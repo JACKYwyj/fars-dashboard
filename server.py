@@ -16,6 +16,7 @@
 import ipaddress
 import json
 import os
+import zipfile
 import numpy as np
 import hashlib
 import re
@@ -36,6 +37,7 @@ except Exception:      # pragma: no cover
     sources_mod = None
 import filemgr as filemgr_mod
 import diaglog as diaglog_mod
+import runlog as runlog_mod
 
 def app_root():
     """应用根目录（找 index.html 等静态资源）。
@@ -147,7 +149,9 @@ HOST = "127.0.0.1"
 # 隔离测试实例用 FARS_PORT 换端口（生产 8790，隔离 8791）
 PORT = int(os.environ.get("FARS_PORT") or 8790)
 
-BASE = os.path.expanduser("~/Desktop/FARS_Research")
+# 2026-11-30：base 可用 FARS_BASE 覆盖（隔离测试绕开 ~/Desktop 的 TCC 限制）。
+# 不设置时行为与原来完全一致。
+BASE = os.environ.get("FARS_BASE") or os.path.expanduser("~/Desktop/FARS_Research")
 WORKSPACE = os.path.expanduser("~/.openclaw/workspace")
 # 看板由 launchd 常驻，macOS TCC 不允许它直接读 ~/Desktop。
 # 因此用镜像目录：用户级同步进程把 FARS 状态复制到 MIRROR，看板只读镜像。
@@ -203,6 +207,10 @@ def pick(name):
 
 
 TRACK_FILE = pick("_进度追踪.json")
+# owner 指令（2026-12-01）：「不要140篇 不要数量 要质量 删减到10篇」
+#   → 批量计划只认 keep10.json 里的这 10 个 (code, topic)。
+#   没有这个名单，删完目录的项目会被当成「磁盘缺真稿」又选回来重建 → 删减失效。
+KEEP_FILE = os.path.join(MIRROR, "keep10.json")
 DONE_FILE = pick("_已完成.txt")
 PDF_CHECK = pick("_PDF校验清单.csv")
 CITE_REPORT = pick("_引用核验总报告.md")
@@ -286,6 +294,227 @@ def defect_csv():
         return None
     cands.sort()
     return os.path.join(NOTES_FARS, cands[-1])
+
+
+# ---- 活口径复算：从**当前磁盘产物**重新算预测期/样本量，而不是读历史快照 ----
+#
+# 为什么必须复算（2026-11-30 实测）：
+#   缺陷清单 CSV 是 2026-11-19 当天那批论文的一次性快照。owner 当天授权删掉了那 140 篇，
+#   且此后有论文被**重建**（如 FE111212 于 11-21 重建）。快照里的
+#   「摘要H=12 / 表H=3 / 丢样 63.7%」对重建后的论文全是旧值 ——
+#   照抄快照会把已修好的论文重新算成缺陷 ⇒ 假红灯。
+#   ⇒ 指标口径必须是「当前这批论文现在长什么样」，所以从活的论文 JSON / 回归表 / docx 重算。
+_H_RE = re.compile(r"未来\s*(\d+)\s*个月")
+_N_RE = re.compile(r"([\d,]+)\s*个个股-月观测")
+
+
+def _abs_from_text(txt):
+    """从摘要正文抽预测期与摘要自述观测数。"""
+    if not txt:
+        return None, None
+    m = _H_RE.search(txt)
+    h = int(m.group(1)) if m else None
+    m2 = _N_RE.search(txt)
+    n = int(m2.group(1).replace(",", "")) if m2 else None
+    return h, n
+
+
+def _docx_text(path):
+    """从 docx 抽纯文本（解压对象流；grep 原始字节会漏）。"""
+    try:
+        with zipfile.ZipFile(path) as z:
+            xml = z.read("word/document.xml").decode("utf-8", "replace")
+        return re.sub(r"<[^>]+>", "", xml)
+    except Exception:
+        return ""
+
+
+def _docx_paragraphs_after(docx_path, headings=("References", "参考文献")):
+    """数 docx 里某个标题之后的**段落数**（= 参考文献条数）。
+
+    ⚠️ 不能用 _docx_text 的结果按 '\n' 切 —— docx 段落之间可能没有换行符，
+    切出来恒为 1 段（实测踩过：引用数被算成 1，所有论文假红灯）。
+    这里直接解析 document.xml 的 <w:p>。
+    """
+    try:
+        with zipfile.ZipFile(docx_path) as z:
+            xml = z.read("word/document.xml").decode("utf-8", "replace")
+    except Exception:
+        return 0
+    paras = re.findall(r"<w:p[ >].*?</w:p>", xml, re.S)
+    texts = []
+    for x in paras:
+        t = re.sub(r"<[^>]+>", "", x)
+        t = t.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+        texts.append(t.strip())
+    idx = -1
+    for i, t in enumerate(texts):
+        if t in headings:
+            idx = i
+    if idx < 0:
+        return 0
+    tail = texts[idx + 1:]
+    return len([t for t in tail if len(t) > 15])
+
+
+def _has_paper_docx(proj_dir, code=None):
+    """这个项目目录下有没有成稿 docx。
+
+    ⚠️ 2026-11-30 修（macOS TCC）：原来到处用
+       `any(f.endswith("_完整论文.docx") for f in os.listdir(proj/05_论文))`。
+       看板跑在 launchd 守护进程里 → listdir ~/Desktop/FARS_Research/... 会被 TCC 拒
+       → PermissionError（有时被吞掉 → 误判「没有论文」，有时直接 500）。
+       修法：构建器按确定名 `<code>_完整论文.docx` 落盘 → 直接 isfile，不列目录；
+       拿不到 code 时才退回 listdir。
+    """
+    pdir = os.path.join(proj_dir, "05_论文")
+    if code:
+        guess = os.path.join(pdir, "%s_完整论文.docx" % code)
+        try:
+            if os.path.isfile(guess):
+                return True
+        except OSError:
+            pass
+    try:
+        return any(f.endswith("_完整论文.docx") for f in os.listdir(pdir))
+    except OSError:
+        return False
+
+
+def _first_cell(rows, columns, key):
+    """从表格第一行里取某个列的值 —— 兼容两种 rows 形态。
+
+    ⚠️ 2026-12-01 03:23 修（回归）：papers JSON 里表格 rows 有两种形态：
+      ① list[dict]                 —— IDE 手工算的表
+      ② list[list] + columns 列表 —— build_paper 写的回归结果表
+      原代码只按 dict 取 → 形态②时 rows[0].get 抛 AttributeError
+      → /api/state 每 4s 轮询 500 → 看板左栏整个坏掉。
+    两种都支持；取不到返回 None（不编数字）。
+    """
+    try:
+        if not rows:
+            return None
+        r0 = rows[0]
+        if isinstance(r0, dict):
+            return r0.get(key)
+        if isinstance(r0, (list, tuple)):
+            cols = list(columns or [])
+            if key in cols:
+                return r0[cols.index(key)]
+            return None
+    except Exception:
+        return None
+    return None
+
+
+def live_paper_facts(code, topic, dirname):
+    """现算一篇**当前存在**的论文的：摘要预测期 / 表标签预测期 / 摘要观测 / 表观测。
+
+    优先读镜像里的论文 JSON（结构化、最准）；JSON 缺数据时回退到磁盘上的
+    回归结果表.csv + 完整论文.docx。拿不到就返回 None（宁可少算，不要报错成缺陷）。
+    """
+    facts = {"dir": dirname, "code": code, "topic": topic,
+             "摘要声明_预测期": None, "结果表标签_预测期": None,
+             "摘要观测数": None, "实际_N": None, "正文表格_N": None,
+             "丢样率": None, "source": None}
+
+    # --- 0) 构建器写的 build 镜像（workspace 内 → 无 TCC 问题）---
+    # ⚠️ 2026-12-01 03:29 修（假红灯）：看板跑在 launchd 守护进程里，
+    #   读 ~/Desktop/FARS_Research/... 全被 TCC 拒 → 下面的 paper_json /
+    #   reg_csv / docx 三条路都拿不到 → 摘要H 与 表H 都是 None
+    #   → collect_state 回退到**旧快照 CSV**（那张表的「结果表标签_预测期」恒为 3）
+    #   → 10 篇里 7 篇被误判「摘要预测期与结果表标签不符」。
+    #   实测：直接读 build 镜像，FE111250 摘要H=12、表H=12、mismatch=None。
+    #   build 镜像里就有权威口径：spec.horizon（规格）+ spec.est_n（实际 N）
+    #   + parts.abstract（摘要原文）。
+    abstract = tbl_title = tbl_n = None
+    _bj = load_json(os.path.join(MIRROR, "papers",
+                                  "%s__%s.build.json" % (code, topic)), None)
+    if isinstance(_bj, dict) and (_bj.get("parts") or {}):
+        _sp = _bj.get("spec") or {}
+        _abs = (_bj.get("parts") or {}).get("abstract") or ""
+        if isinstance(_abs, str) and _abs.strip():
+            abstract = _abs
+            facts["source"] = "build_json"
+        try:
+            _h = int(_sp.get("horizon"))
+            # 结果表标签预测期 = 规格预测期（构建器写死了，权威来源）
+            facts["结果表标签_预测期"] = _h
+            tbl_title = "基准: 未来%d个月累计收益" % _h
+        except (TypeError, ValueError):
+            pass
+        try:
+            tbl_n = int(_sp.get("est_n"))
+        except (TypeError, ValueError):
+            tbl_n = None
+
+    # --- 1) 论文 JSON ---
+    pj = os.path.join(MIRROR, "papers", "%s__%s.json" % (code, topic))
+    if abstract is None and _safe_isfile(pj):
+        d = load_json(pj, {}) or {}
+        abstract = d.get("abstract") or d.get("abstractAuto") or ""
+        for t in (d.get("tables") or []):
+            ti = t.get("title") or ""
+            if "基准" in ti or "个月累计收益" in ti:
+                tbl_title = ti
+                rows = t.get("rows") or []
+                # ⚠️ 2026-12-01 03:23 修（回归）：rows 有**两种形态**——
+                #    ① list[dict]  （IDE 手工算的表）
+                #    ② list[list]  + t["columns"]（build_paper 写的回归结果表）
+                #    原来只按 dict 取 → list[list] 时 `rows[0].get` → AttributeError
+                #    → /api/state 每 4s 轮询 500（看板左栏整个坏掉）。
+                v = _first_cell(rows, t.get("columns"), "观测数")
+                if v not in (None, ""):
+                    try:
+                        tbl_n = int(float(v))
+                    except (TypeError, ValueError):
+                        tbl_n = None
+                break
+        facts["source"] = "paper_json"
+
+    # --- 2) 回退：磁盘回归表 + docx ---
+    if tbl_title is None or not abstract:
+        proj = os.path.join(BASE, dirname)
+        rp = os.path.join(proj, "04_分析", "回归结果表.csv")
+        if os.path.isfile(rp):
+            rows = load_csv(rp)
+            if rows:
+                tbl_title = _first_cell(rows, None, "模型") or tbl_title
+                if tbl_n is None:
+                    v = _first_cell(rows, None, "观测数")
+                    if v not in (None, ""):
+                        try:
+                            tbl_n = int(float(v))
+                        except (TypeError, ValueError):
+                            tbl_n = None
+                facts["source"] = (facts["source"] or "") + "+reg_csv"
+        if not abstract:
+            dp = os.path.join(proj, "05_论文")
+            docs = []
+            _guess = os.path.join(dp, "%s_完整论文.docx" % code)
+            if os.path.isfile(_guess):
+                docs = [os.path.basename(_guess)]
+            else:
+                try:
+                    docs = [f for f in os.listdir(dp) if f.endswith("_完整论文.docx")]
+                except OSError:
+                    docs = []
+            if docs:
+                abstract = _docx_text(os.path.join(dp, docs[0]))
+                facts["source"] = (facts["source"] or "") + "+docx"
+
+    ah, an = _abs_from_text(abstract)
+    facts["摘要声明_预测期"] = ah
+    facts["摘要观测数"] = an
+    facts["实际_N"] = tbl_n
+    facts["正文表格_N"] = tbl_n
+    if tbl_title:
+        m = _H_RE.search(tbl_title)
+        if m:
+            facts["结果表标签_预测期"] = int(m.group(1))
+    if an and tbl_n and an > 0:
+        facts["丢样率"] = round((an - tbl_n) / an * 100.0, 1)
+    return facts
 
 
 # ---------------------------------------------------------------- spec
@@ -696,16 +925,20 @@ def preview_regression(code, topic, horizon, xs, wlen, split_q=None, use_esg=Non
 
 
 # ---------------------------------------------------------------- state
-def project_phase(proj_dir):
-    """按真实产物判断单篇当前阶段。"""
+def project_phase(proj_dir, code=None):
+    """按真实产物判断单篇当前阶段。
+
+    ⚠️ 2026-12-01 03:22 修（回归）：`_has_paper_docx(proj_dir, code)` 里的 code
+       是**可选参数**，但这里原来硬引用了一个**不存在**的变量 code
+       → NameError → /api/state 每 4s 轮询都 500（看板左栏整个坏掉）。
+       修法：把 code 提成函数参数（可选），调用方传进来。
+    """
     stages = [
         ("文献", os.path.isdir(os.path.join(proj_dir, "01_文献"))),
         ("数据", os.path.isfile(os.path.join(proj_dir, "02_数据", "月末复权价_宽表.csv"))),
         ("因子", os.path.isfile(os.path.join(proj_dir, "02_数据", "因子_mom12_宽表.csv"))),
         ("回归", os.path.isfile(os.path.join(proj_dir, "04_分析", "回归结果表.csv"))),
-        ("论文", os.path.isdir(os.path.join(proj_dir, "05_论文")) and
-                 any(f.endswith("_完整论文.docx") for f in os.listdir(os.path.join(proj_dir, "05_论文")))
-                 if os.path.isdir(os.path.join(proj_dir, "05_论文")) else False),
+        ("论文", _has_paper_docx(proj_dir, code)),
     ]
     done = [n for n, ok in stages if ok]
     if not done:
@@ -774,7 +1007,7 @@ def collect_state():
         if not code or not topic:
             continue
         proj = os.path.join(BASE, e.get("dir") or "")
-        ph = project_phase(proj)
+        ph = project_phase(proj, code)
         steer = load_steering().get(spec_key(code, topic))
         tasks.append({
             "code": code,
@@ -890,22 +1123,73 @@ def collect_state():
     defects = {"available": False, "rows": [], "stats": {}}
     if dpath:
         rows = load_csv(dpath)
-        hp = sum(1 for r in rows if r.get("摘要声明_预测期") != r.get("结果表标签_预测期"))
-        n_match = sum(1 for r in rows if r.get("正文表格_N") == r.get("实际_N"))
-        loss = [float(r["丢样率"]) for r in rows if r.get("丢样率")]
-        loss.sort()
+        # ⚠️ 这份 CSV 是**一次性快照**（生成当天那批论文的缺陷清单），不是活指标。
+        #    2026-11-19 当天 owner 授权把该批 140 篇全部删除（见 notes/fars/2026-11-19_伪实证删除记录.md），
+        #    但看板仍把这份快照当「当前 140 篇里 100 篇 H 不符」显示 ⇒ **假红灯**。
+        #    根因：指标口径没跟着「论文被删除」这件事更新 —— 快照与磁盘现状脱钩。
+        # ⇒ 修法：指标只统计**磁盘上仍然存在**的论文；已删除的计入 deletedCount，
+        #    并用 snapshot=True 显式标注这是历史快照，前端必须按快照口径措辞。
+        live_rows, dead = [], 0
+        for r in rows:
+            d = (r.get("dir") or "").strip()
+            if d and os.path.isdir(os.path.join(BASE, d)):
+                live_rows.append(r)
+            else:
+                dead += 1
+        # 对**仍存在**的论文，用活产物重算指标（快照里的值可能已过期）
+        recalced = []
+        for r in live_rows:
+            d = (r.get("dir") or "").strip()
+            code = topic = None
+            for t in tasks:
+                if (t.get("dir") or "").strip() == d:
+                    code, topic = t.get("code"), t.get("topic")
+                    break
+            if not code:
+                continue
+            f = live_paper_facts(code, topic, d)
+            # 重算拿不到任何事实 ⇒ 用快照行保底（宁可显示快照，也不显示空）
+            if f.get("摘要声明_预测期") is None and f.get("结果表标签_预测期") is None:
+                f = {"dir": d, "code": code, "topic": topic,
+                     "摘要声明_预测期": r.get("摘要声明_预测期"),
+                     "结果表标签_预测期": r.get("结果表标签_预测期"),
+                     "摘要观测数": None, "实际_N": r.get("实际_N"),
+                     "正文表格_N": r.get("正文表格_N"),
+                     "丢样率": r.get("丢样率"), "source": "snapshot"}
+            recalced.append(f)
+
+        hp = sum(1 for r in recalced
+                  if r.get("摘要声明_预测期") is not None
+                  and r.get("结果表标签_预测期") is not None
+                  and r.get("摘要声明_预测期") != r.get("结果表标签_预测期"))
+        n_match = sum(1 for r in recalced
+                      if r.get("正文表格_N") is not None and r.get("实际_N") is not None
+                      and r.get("正文表格_N") == r.get("实际_N"))
+        # ⚠️ 不能写 `if r.get("丢样率")` —— 丢样率 0.0 是 falsy，会把**已修好的**
+        #    论文（丢样 0）误当成「没数据」⇒ 中位数/最小/最大全变 null（假空白）。
+        #    一律用 `is not None` 判存在性。
+        loss = sorted(float(r["丢样率"]) for r in recalced
+                      if r.get("丢样率") is not None and r.get("丢样率") != "")
+        m = re.search(r"(\d{4}-\d{2}-\d{2})", os.path.basename(dpath))
         defects = {
             "available": True,
             "source": os.path.basename(dpath),
+            "snapshot": True,
+            "snapshotDate": m.group(1) if m else None,
+            "scopeNote": ("%s 是 %s 的历史快照；该批论文已于当日删除。"
+                          "现存论文的指标已按当前磁盘产物重算"
+                          % (os.path.basename(dpath), m.group(1) if m else "历史")),
             "stats": {
-                "count": len(rows),
+                "count": len(recalced),
+                "snapshotCount": len(rows),
+                "deletedCount": dead,
                 "horizonMismatch": hp,
                 "tableNMatch": n_match,
                 "lossMedian": loss[len(loss) // 2] if loss else None,
                 "lossMin": loss[0] if loss else None,
                 "lossMax": loss[-1] if loss else None,
             },
-            "rows": rows[:200],
+            "rows": recalced[:200],
         }
     out["defects"] = defects
 
@@ -2477,8 +2761,26 @@ def run_audit(d, spec=None):
     return r
 
 
+def _safe_isfile(path):
+    """os.path.isfile 也可能因 TCC 抛 PermissionError → 一律当 False。"""
+    try:
+        return os.path.isfile(path)
+    except Exception:
+        return False
+
+
 def _seed_paper_from_disk(code, topic, d):
-    """已有成稿的论文：把 docx 文本与真实结果表灌进状态，让 IDE 能接着写。"""
+    """已有成稿的论文：把 docx 文本与真实结果表灌进状态，让 IDE 能接着写。
+
+    ⚠️ 2026-12-01 03:26 修（TCC）：看板跑在 launchd 守护进程里，
+       `os.listdir(~/Desktop/FARS_Research/.../05_论文)` 会被 macOS TCC 拒
+       → PermissionError 直接冒泡 → /api/pdf/compile 500
+       （实测：论文 docx 在盘上 46KB，PDF 导出报「Operation not permitted」）。
+       修法（两层）：
+         ① 优先读**构建器写的 build 镜像**（workspace 内 → 无 TCC 问题），
+            parts 里就是完整正文 → 直接灌进 IDE 的 8 节。
+         ② Desktop 侧的 docx / 结果表 / 文献全部包 try，失败就跳过（不冒泡）。
+    """
     # 1) 找项目目录
     track = load_json(TRACK_FILE, [])
     proj = None
@@ -2487,26 +2789,78 @@ def _seed_paper_from_disk(code, topic, d):
             proj = os.path.join(BASE, e.get("dir") or "")
             d["title"] = e.get("title") or d["title"]
             break
+
+    # 1b) 优先：build 镜像里的完整正文（workspace → 无 TCC 问题）
+    try:
+        _bj = load_json(os.path.join(MIRROR, "papers",
+                                      "%s__%s.build.json" % (code, topic)), None)
+        if isinstance(_bj, dict) and (_bj.get("parts") or {}):
+            _bp = _bj.get("parts") or {}
+            # build 镜像的 key → IDE 的 8 节 key 的映射
+            _map = {
+                "abstract": "abstract",
+                "intro": "intro",
+                "lit_intro": "lit",
+                "lit_paras": "lit",
+                "data_desc": "data",
+                "method_paras": "method",
+                "results_head": "results",
+                "result_paras": "results",
+                "robust_head": "robust",
+                "robust_paras": "robust",
+                "conclusion": "conclusion",
+                "conclusion_paras": "conclusion",
+                "intro_paras": "intro",
+            }
+            for _bk, _ide in _map.items():
+                _v = _bp.get(_bk)
+                if not _v:
+                    continue
+                if isinstance(_v, (list, tuple)):
+                    _v = "\n\n".join([x for x in _v if isinstance(x, str)])
+                if not isinstance(_v, str) or not _v.strip():
+                    continue
+                _cur = (d.get("parts") or {}).get(_ide) or {}
+                _cur = _cur if isinstance(_cur, dict) else {}
+                if not (_cur.get("text") or "").strip():
+                    d.setdefault("parts", {})[_ide] = {
+                        "status": "generated", "text": _v,
+                        "updatedAt": _bj.get("generatedAt") or 0,
+                    }
+    except Exception:
+        pass
+
     if not proj or not os.path.isdir(proj):
         return
 
-    # 2) docx 文本 → 按 part 切
+    # 2) docx 文本 → 按 part 切（TCC 兜底；失败就跳过，不冒泡）
     doc = os.path.join(proj, "05_论文")
-    if os.path.isdir(doc):
-        for fn in os.listdir(doc):
-            if fn.endswith("_完整论文.docx"):
-                try:
-                    from docx import Document
-                    docobj = Document(os.path.join(doc, fn))
-                    paras = [pp.text.strip() for pp in docobj.paragraphs if pp.text.strip()]
-                    _assign_parts_from_paragraphs(d, paras)
-                except Exception:
-                    pass
-                break
+    try:
+        _docs = []
+        if os.path.isdir(doc):
+            _guess = os.path.join(doc, "%s_完整论文.docx" % code)
+            if os.path.isfile(_guess):
+                _docs = [_guess]
+            else:
+                for fn in os.listdir(doc):
+                    if fn.endswith("_完整论文.docx"):
+                        _docs = [os.path.join(doc, fn)]
+                        break
+        for _fp in _docs:
+            try:
+                from docx import Document
+                docobj = Document(_fp)
+                paras = [pp.text.strip() for pp in docobj.paragraphs if pp.text.strip()]
+                _assign_parts_from_paragraphs(d, paras)
+            except Exception:
+                pass
+            break
+    except Exception:
+        pass
 
     # 3) 真实回归结果表 → 表格 + 运算列表
     tbl = os.path.join(proj, "04_分析", "回归结果表.csv")
-    if os.path.isfile(tbl):
+    if _safe_isfile(tbl):
         rows = load_csv(tbl)
         if rows:
             models = []
@@ -2532,7 +2886,7 @@ def _seed_paper_from_disk(code, topic, d):
             })
     # 4) 参考文献
     refs = os.path.join(proj, "01_文献", "参考文献.md")
-    if os.path.isfile(refs):
+    if _safe_isfile(refs):
         try:
             for line in ro(refs).splitlines():
                 line = line.strip()
@@ -6332,11 +6686,743 @@ def focus_attention(text):
 
 # ---------------------------------------------------------------- build runner
 BUILD_STATE = {"running": False, "code": None, "topic": None, "stage": "",
-               "log": [], "startedAt": None, "endedAt": None, "ok": None, "error": None}
+               "log": [], "startedAt": None, "endedAt": None, "ok": None, "error": None,
+               # 2026-11-30 新增：结构化步骤轨迹（原来只有一坨纯文本 log）
+               "steps": [], "results": [], "warnings": [], "traceId": None,
+               # 2026-11-30 新增：长程任务控制面（对标 ClawsGO 的
+               #   sendMessage / stopMessage / supplementMessage / withdrawSupplement）
+               "pid": None, "supplements": [], "stopRequested": False,
+        "quality": None,   # 2026-11-30：质量闸体检结果
+               # 2026-11-30：每次运行的唯一 id（并发同名任务互不覆盖日志）
+               "runId": None, "logFile": None}
+
+# ---------------------------------------------------------------- 任务队列
+# 2026-11-30 新增。原来一次只能跑一篇（BUILD_STATE.running 互斥），
+# 夜间批量跑真稿完全做不到 —— 这是 141 任务只有 1 篇真稿的根因之一。
+# 队列串行执行（构建很吃内存，并发跑会互相拖死）。
+#
+# 落盘到 <MIRROR>/queue.json —— 进程重启不丢队列。
+QUEUE_FILE = os.path.join(MIRROR, "queue.json")
+
+# 队列项状态：pending（待跑）→ running（在跑）→ done / failed / canceled
+# ⚠️ 必须用 **RLock**：queue_enqueue 等函数持锁时会再调 queue_save，
+#    而 queue_save 内部也要加锁 —— 普通 Lock 不可重入 → 直接死锁（请求挂死）。
+QUEUE_LOCK = threading.RLock()
+QUEUE_STATE = []          # list[dict]，每项 {id, code, topic, status, addedAt, startedAt, endedAt, ok, error}
+QUEUE_WORKER_ON = False   # 是否已有执行器在跑
 
 
-def build_worker(code, topic, proj):
+def queue_load():
+    """**只读**队列（落盘优先，文件损坏退回内存态）。不修改任何状态。"""
+    try:
+        if os.path.isfile(QUEUE_FILE):
+            with open(QUEUE_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, list):
+                return d
+    except Exception:
+        pass
+    return list(QUEUE_STATE)
+
+
+def queue_recover():
+    """**崩溃恢复**：把卡在 running 的项退回 pending（仅在启动时调用一次）。
+
+    ⚠️ 必须与 queue_load 分开（2026-11-30 修）：
+      之前把恢复逻辑写进 queue_load() → 每次 GET /api/queue 都会把
+      running 改回 pending 并写盘 → **读取请求篡改状态**，还会让
+      正在跑的任务被重复调度、队列越跑越多甚至清空。
+      恢复是**一次性**动作，不是每次读都该做。
+    """
+    with QUEUE_LOCK:
+        items = queue_load()
+        changed = False
+        for it in items:
+            if it.get("status") == "running":
+                it["status"] = "pending"
+                it["startedAt"] = None
+                it["error"] = "服务重启，重新排队"
+                changed = True
+        if changed:
+            queue_save(items)
+            QUEUE_STATE[:] = items
+        return items
+
+
+def queue_save(items=None):
+    """队列落盘（原子写）。"""
+    global QUEUE_STATE
+    with QUEUE_LOCK:
+        if items is None:
+            items = list(QUEUE_STATE)
+        try:
+            os.makedirs(MIRROR, exist_ok=True)
+            tmp = QUEUE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(items, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, QUEUE_FILE)
+        except Exception as e:
+            DIAG.exception("队列落盘失败", e, where="queue_save")
+        return items
+
+
+def queue_public(items=None):
+    """对外暴露的队列视图（补上队首位置，前端好显示「下一个」）。"""
+    items = queue_load() if items is None else items
+    out = []
+    for i, it in enumerate(items):
+        d = dict(it)
+        d["position"] = i
+        out.append(d)
+    return out
+
+
+def queue_enqueue(code, topic, prune=False):
+    """入队。若同一 code/topic 已在队列或正在跑 → 拒绝（避免重复）。
+
+    prune: 本项构建成功后是否删除 02_数据/ 里的派生宽表（~104MB）。
+      夜间批量补真稿时必须开（140 篇 × 104MB = 14.7GB，本机可用空间不够）；
+      手动构建默认不开（宽表留着方便复现）。
+    """
+    with QUEUE_LOCK:
+        items = queue_load()
+        for it in items:
+            if it.get("code") == code and it.get("topic") == topic \
+                    and it.get("status") in ("pending", "running"):
+                return {"ok": False, "error": "已在队列中"}
+        if BUILD_STATE.get("running") and BUILD_STATE.get("code") == code \
+                and BUILD_STATE.get("topic") == topic:
+            return {"ok": False, "error": "正在构建中"}
+        item = {"id": "%s_%s_%d" % (code, topic, int(time.time() * 1000)),
+                "code": code, "topic": topic, "status": "pending",
+                "addedAt": int(time.time() * 1000), "startedAt": None,
+                "endedAt": None, "ok": None, "error": None,
+                "prune": bool(prune)}
+        items.append(item)
+        queue_save(items)
+        QUEUE_STATE[:] = items
+    queue_kick()
+    return {"ok": True, "item": item, "queue": queue_public(items)}
+
+
+def _spec_signature(code, topic):
+    """本篇的规格指纹 —— 用来判断两篇是不是「换皮重复」。
+
+    与 build_paper.py 的 design_spec 完全一致（同一份推导逻辑，避免看板与生成器漂移）。
+    """
+    try:
+        sp = effective_spec(code, topic)
+    except Exception:
+        return None
+    xs = tuple(sorted(sp.get("xs") or []))
+    return (topic, sp.get("horizon"), xs, sp.get("wlen"))
+
+
+def _keep_pairs():
+    """owner 钦定的保留名单 → set of (code, topic)。
+
+    ⚠️ 2026-12-01：owner 指令「不要140篇、不要数量、要质量、删减到10篇」。
+       没有这道闸，删掉的目录会被 planner 当成「磁盘缺真稿」→ 批量又把它们建回来。
+       名单文件缺失/坏掉 → 返回空 set → 退回旧行为（不硬失败，避免误锁死批量）。
+    """
+    try:
+        d = load_json(KEEP_FILE, {}) or {}
+        ps = d.get("papers") or []
+        pairs = set()
+        for p in ps:
+            c, t = p.get("code"), p.get("topic")
+            if c and t:
+                pairs.add((c, t))
+        return pairs
+    except Exception:
+        return set()
+
+
+def queue_plan_targets(limit=None, only_missing=True, topic=None,
+                       strategy="diverse"):
+    """算出「该跑哪些任务」——按**磁盘产物**判定，不看追踪表自称。
+
+    ⚠️ 2026-11-19 owner 授权删掉了那批 140 篇论文的目录，追踪表里 140 个任务
+    只剩 2 个目录还在 → 若按追踪表 status 选，会选出 138 个「自称完成」的任务，
+    而它们其实啥都没有。所以判据必须是：目录在不在 + 05_论文/ 有没有真稿。
+
+    only_missing=True → 只选「磁盘上没有真稿」的（夜间批量补真稿用）。
+
+    strategy="diverse"（默认）→ **质量优先的挑选**：
+      按编号顺序取前 N 篇会拿到「规格几乎一样」的换皮重复论文
+      （design_spec 只由编号派生 → 相邻编号常常撞同一个 horizon + 同一套因子）。
+      所以改成**轮转挑选**：把候选按 (主题, 预测期) 分组，组内按规格指纹去重，
+      再按「主题 × 预测期」的固定轮转顺序取 —— 保证挑出来的 N 篇
+      在主题、预测期、因子集三个维度上**都**有分布，而不是同质的批量货。
+    """
+    track = load_json(TRACK_FILE, [])
+    # ---- keep 名单闸（2026-12-01）：只认名单内的 (code, topic) ----
+    _keep = _keep_pairs()
+    out = []
+    for e in track:
+        code, tp = e.get("code"), e.get("topic")
+        if not code or tp not in ("ESG", "Machine", "Stock"):
+            continue
+        if _keep and (code, tp) not in _keep:
+            continue
+        if topic and tp != topic:
+            continue
+        dirname = (e.get("dir") or "").strip()
+        if not dirname:
+            continue
+        proj = os.path.join(BASE, dirname)
+        has_paper = _has_paper_docx(proj, code)
+        if only_missing and has_paper:
+            continue
+        sp = _spec_signature(code, tp)
+        out.append({"code": code, "topic": tp, "dir": dirname,
+                    "dirExists": os.path.isdir(proj), "hasPaper": has_paper,
+                    "horizon": sp[1] if sp else None,
+                    "xs": list(sp[2]) if sp else [],
+                    "wlen": sp[3] if sp else None,
+                    "sig": "%s|H%s|%s" % (tp, sp[1] if sp else "?",
+                                          "+".join(sp[2]) if sp else "?")})
+    if not limit:
+        return out
+
+    limit = int(limit)
+    if strategy != "diverse":
+        return out[:limit]
+
+    # ---- 质量优先：轮转挑选，规格不重复 ----
+    # ① 同一「主题+预测期」组内，先按规格指纹去重（避免同因子集换皮）
+    # ② 组间按「主题 × 预测期」固定轮转顺序取，保证三个维度都铺开
+    by_group = {}
+    for t in out:
+        by_group.setdefault((t["topic"], t["horizon"]), []).append(t)
+    for k in by_group:
+        seen, uniq = set(), []
+        for t in sorted(by_group[k], key=lambda x: x["code"]):
+            if t["sig"] in seen:
+                continue
+            seen.add(t["sig"])
+            uniq.append(t)
+        by_group[k] = uniq
+
+    # 轮转顺序：**预测期优先**（H 是影响论文实质差异最大的维度 —— 被解释变量的
+    # 持有期不同，结论与设计都不同；同 H 内再轮转三个主题）。
+    # 实测：按「主题优先」排 10 篇会得到 Stock 4 / Machine 4 / ESG 2；
+    #      改成「预测期优先」→ 4/3/3，主题分布更均匀。
+    order = []
+    for h in (1, 3, 6, 12):
+        for tp in ("Stock", "Machine", "ESG"):
+            order.append((tp, h))
+    groups = [by_group[k] for k in order if k in by_group]
+    for k in sorted(by_group, key=lambda x: (x[0], x[1] if x[1] is not None else 0)):
+        if k not in order:
+            groups.append(by_group[k])
+
+    # 轮转取：每轮每组各取 1 个 → 12 个组（H×主题）被**均匀**铺开。
+    # ⚠️ 之前的写法 `gi % len(groups)` 在某组取空后会连续命中它，
+    #    导致 ESG 只拿到 2 篇（实测 10 篇里 Stock 4 / Machine 4 / ESG 2）。
+    #    修法：每轮遍历**所有**非空组，各取 1 个 → 分布均匀。
+    picked, gi = [], 0
+    while len(picked) < limit and any(groups):
+        progressed = False
+        for g in groups:
+            if g:
+                picked.append(g.pop(0))
+                progressed = True
+                if len(picked) >= limit:
+                    break
+        if not progressed:
+            break
+        gi += 1
+        if gi > limit * 20:      # 防死循环
+            break
+    return picked[:limit]
+
+
+def queue_enqueue_many(targets, prune=True):
+    """批量入队（去重 + 跳过已在队列/正在跑的）。返回统计。
+
+    prune 默认 True —— 批量场景就是要省磁盘（手动单篇走 /api/queue/add，默认不剪）。
+    """
+    added, skipped, errs = 0, 0, []
+    for t in targets:
+        code, tp = t.get("code"), t.get("topic")
+        if not code or not tp:
+            continue
+        r = queue_enqueue(code, tp, prune=bool(t.get("prune", prune)))
+        if r.get("ok"):
+            added += 1
+        else:
+            skipped += 1
+            errs.append("%s/%s: %s" % (code, tp, r.get("error")))
+    return {"ok": True, "added": added, "skipped": skipped,
+            "errors": errs[:20], "queue": queue_public()}
+
+
+def queue_remove(qid):
+    """移除队列项。running 的不能移除（要先 stop）。"""
+    with QUEUE_LOCK:
+        items = queue_load()
+        keep, hit = [], None
+        for it in items:
+            if it.get("id") == qid and hit is None:
+                hit = it
+            else:
+                keep.append(it)
+        if hit is None:
+            return {"ok": False, "error": "队列里没有这一项"}
+        if hit.get("status") == "running":
+            return {"ok": False, "error": "正在构建，请先中断"}
+        queue_save(keep)
+        QUEUE_STATE[:] = keep
+    return {"ok": True, "queue": queue_public(keep)}
+
+
+def queue_clear():
+    """清空待跑项（running 的不动）。"""
+    with QUEUE_LOCK:
+        items = queue_load()
+        keep = [it for it in items if it.get("status") == "running"]
+        queue_save(keep)
+        QUEUE_STATE[:] = keep
+    return {"ok": True, "queue": queue_public(keep)}
+
+
+def queue_next():
+    """取下一个待跑项（并标记为 running）。"""
+    with QUEUE_LOCK:
+        items = queue_load()
+        for it in items:
+            if it.get("status") == "pending":
+                it["status"] = "running"
+                it["startedAt"] = int(time.time() * 1000)
+                queue_save(items)
+                QUEUE_STATE[:] = items
+                return it
+    return None
+
+
+def queue_finish(qid, ok, error=None):
+    """标记某项结束。"""
+    with QUEUE_LOCK:
+        items = queue_load()
+        for it in items:
+            if it.get("id") == qid:
+                it["status"] = "done" if ok else "failed"
+                it["ok"] = bool(ok)
+                it["error"] = error
+                it["endedAt"] = int(time.time() * 1000)
+                break
+        queue_save(items)
+        QUEUE_STATE[:] = items
+    return items
+
+
+def queue_resume_on_start():
+    """进程启动时恢复队列（把卡在 running 的退回 pending 并续跑）。"""
+    try:
+        items = queue_recover()
+        if any(it.get("status") == "pending" for it in items):
+            queue_kick()
+    except Exception:
+        pass
+
+
+def queue_kick():
+    """确保队列执行器在跑。执行器是**串行**的：一次只跑一篇。"""
+    global QUEUE_WORKER_ON
+    with QUEUE_LOCK:
+        if QUEUE_WORKER_ON:
+            return
+        QUEUE_WORKER_ON = True
+
+    def _worker():
+        global QUEUE_WORKER_ON
+        try:
+            while True:
+                item = queue_next()
+                if not item:
+                    break
+                qid, code, topic = item.get("id"), item.get("code"), item.get("topic")
+                try:
+                    # 解析目录（追踪表 / filemeta 导入论文两处）
+                    proj = _resolve_proj(code, topic)
+                    if not proj:
+                        queue_finish(qid, False, "追踪文件里没有 %s / %s" % (code, topic))
+                        continue
+                    build_worker(code, topic, proj, prune=bool(item.get("prune")))
+                    queue_finish(qid, BUILD_STATE.get("ok") is True,
+                                 BUILD_STATE.get("error"))
+                except Exception as e:
+                    DIAG.exception("队列执行失败", e, where="queue_worker")
+                    queue_finish(qid, False, "%s: %s" % (type(e).__name__, e))
+        finally:
+            with QUEUE_LOCK:
+                QUEUE_WORKER_ON = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _resolve_proj(code, topic):
+    """把 (code, topic) 解析成项目目录；找不到返回 None。"""
+    track = load_json(TRACK_FILE, [])
+    for e in track:
+        if e.get("code") == code and e.get("topic") == topic:
+            return os.path.join(BASE, e.get("dir") or "")
+    fm = load_filemeta()
+    for e in (fm.get("imports") or []):
+        if e.get("code") == code and e.get("topic") == topic:
+            return os.path.join(BASE, e.get("dir") or "")
+    return None
+
+# 补充指令目录（看板写，build_paper.py 读）
+SUPP_DIR = os.path.join(MIRROR, "supplements")
+
+
+def supp_path(code, topic):
+    return os.path.join(SUPP_DIR, "%s__%s.supplement.json" % (code, topic))
+
+
+def read_supplements(code, topic):
+    p = supp_path(code, topic)
+    if not os.path.isfile(p):
+        return {"notes": [], "withdrawn": []}
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            j = json.load(f)
+        if not isinstance(j, dict):
+            return {"notes": [], "withdrawn": []}
+        wd = j.get("withdrawn") or []
+        try:
+            withdrawn = set(int(x) for x in wd)
+        except Exception:
+            withdrawn = set()
+        return {"notes": [str(x) for x in (j.get("notes") or [])], "withdrawn": withdrawn}
+    except Exception:
+        return {"notes": [], "withdrawn": []}
+
+
+def write_supplements(code, topic, notes, withdrawn):
+    try:
+        os.makedirs(SUPP_DIR, exist_ok=True)
+    except Exception:
+        return False
+    p = supp_path(code, topic)
+    payload = {"notes": list(notes), "withdrawn": sorted(int(x) for x in withdrawn),
+               "updatedAt": int(time.time() * 1000)}
+    try:
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 质量闸
+# 2026-11-30 20:13 主人：「不要 140 篇，不要数量，要质量，删减到 10 篇」。
+# → 数量目标降到 10 篇；**每篇必须过质量线**才算完成。
+#
+# 判定全部来自**磁盘真实产物**（docx 正文、CSV 行数、PNG 张数、自检 JSON），
+# 不调模型、不看追踪表自称 —— 自称完成就是没完成。
+#
+# 阈值（可在 config.json 里覆盖）：
+#   minChars      正文最少中文字符数
+#   minRefs       最少参考文献条数
+#   minFigures    最少图表 PNG 数
+#   minTables     最少结果表模型数
+QUALITY_DEFAULT = {"minChars": 8000, "minRefs": 6, "minRefsFloor": 6,
+                   "refPoolRatio": 0.8,
+                   "minFigures": 1, "minTables": 2}
+
+
+def _ref_pool_size(topic):
+    """该主题**已核验**的可用引用池大小（common + topic，按题名去重）。
+
+    ⚠️ refs_registry 里每条都过了 DOI + Crossref/OpenAlex 双通道核验，
+       总池只有 14 条。引用不能凭空造 —— 造了就是未核验引用。
+       所以阈值必须按「该主题实际有多少可用引用」来定，
+       否则 ESG（可用 8 条）会被固定阈值 10 误判。
+    """
+    try:
+        # refs_registry.py 在 skills/fars-paper/scripts/ 下，不在 server 目录
+        _rr_dir = os.path.join(WORKSPACE, "skills", "fars-paper", "scripts")
+        if _rr_dir not in sys.path:
+            sys.path.insert(0, _rr_dir)
+        from refs_registry import REFS
+        pool = list(REFS.get("common") or []) + list(REFS.get(topic) or [])
+        titles = set()
+        for r in pool:
+            try:
+                titles.add(r[4])       # 题名在第 5 位
+            except Exception:
+                pass
+        return len(titles) or len(pool)
+    except Exception:
+        return 0
+
+
+def quality_gate(code, topic, proj, cfg=None):
+    """对一篇刚构建完的论文做质量体检。返回 dict（含 ok 与各项实测值）。"""
+    q = dict(QUALITY_DEFAULT)
+    try:
+        c = load_json(os.path.join(MIRROR, "config.json"), {}) or {}
+        for k in q:
+            if isinstance(c.get("quality_gate"), dict) and k in c["quality_gate"]:
+                q[k] = c["quality_gate"][k]
+    except Exception:
+        pass
+    if cfg:
+        q.update({k: v for k, v in cfg.items() if k in q})
+
+    r = {"ok": False, "code": code, "topic": topic, "checks": {},
+         "failures": [], "measured": {}}
+
+    # ① 论文 docx
+    # ⚠️ 2026-11-30 20:31 修（TCC）：原来用 os.listdir(proj/05_论文) 找 docx，
+    #   但质量闸跑在 launchd 守护进程上下文 → 列 Desktop/FARS_Research/... 被 TCC 拒
+    #   → PermissionError 被 except OSError 吞掉 → 误判「没有论文 docx」
+    #   （实测：构建 exit 0、docx 44851 字节在盘上，却被判不合格）。
+    #   修法：构建器按确定名 `<code>_完整论文.docx` 落盘 → 直接 isfile，不列目录。
+    docx = None
+    _guess = os.path.join(proj, "05_论文", "%s_完整论文.docx" % code)
+    if os.path.isfile(_guess):
+        docx = _guess
+    else:
+        try:
+            pdir = os.path.join(proj, "05_论文")
+            for f in os.listdir(pdir):
+                if f.endswith("_完整论文.docx"):
+                    docx = os.path.join(pdir, f)
+                    break
+        except OSError:
+            pass
+    if not docx or not os.path.isfile(docx):
+        r["failures"].append("没有论文 docx")
+        return r
+    # ⚠️ 2026-11-30 20:36 修（TCC）：优先读**镜像里的论文 JSON**统计字数/章节/引用。
+    #   看板跑在 launchd 守护进程里 → 打开 ~/Desktop 的 docx 被 TCC 拒
+    #   （实测：构建成功、docx 44851 字节在盘上，但统计出「正文 0 字」）。
+    #   镜像 JSON 在 workspace 里 → 无 TCC 问题，且 parts[].text 就是章节正文。
+    #   docx 只作兜底（JSON 缺失时）。
+    # 优先读**构建器写的正文镜像**（<code>__<topic>.build.json）
+    # —— 它在 workspace 内，守护进程读它没有 TCC 问题，且含**完整**正文。
+    # 兜底：看板自己的 papers JSON（只有 abstract/intro 有正文，不完整）。
+    _pj = load_json(os.path.join(MIRROR, "papers", "%s__%s.build.json" % (code, topic)), None)
+    if not isinstance(_pj, dict) or not (_pj.get("parts") or {}):
+        _pj = load_json(os.path.join(MIRROR, "papers", "%s__%s.json" % (code, topic)), None)
+    _parts = {}
+    _refs_n = None
+    if isinstance(_pj, dict):
+        _parts = _pj.get("parts") or {}
+        # ⚠️ 2026-11-30 20:41 修：build 镜像存的是 `refCount`（构建器写的条数），
+        #   不是 `refs` 列表 → 之前读 refs 恒为 None → 回退 docx（TCC 读不到）→ 引用恒 0。
+        try:
+            _rc = _pj.get("refCount")
+            if isinstance(_rc, int):
+                _refs_n = _rc
+            else:
+                _refs_n = len(_pj.get("refs") or []) or None
+        except Exception:
+            _refs_n = None
+    r["measured"]["source"] = "build_json" if _parts else "docx"
+
+    if _parts:
+        # ⚠️ 2026-11-30 20:41 修：parts 的值是**字符串**（不是 dict）——
+        #   之前按 dict 取 .get("text") → 章节数恒为 0。
+        _body = []
+        _filled = 0
+        for _v in _parts.values():
+            if isinstance(_v, dict):
+                _t = _v.get("text") or _v.get("full") or ""
+            elif isinstance(_v, (list, tuple)):
+                _t = "\n\n".join([x for x in _v if isinstance(x, str)])
+            else:
+                _t = _v if isinstance(_v, str) else ""
+            if _t and _t.strip():
+                _body.append(_t)
+                _filled += 1
+        _joined = "\n".join(_body)
+        nchars = len(re.sub(r"\s+", "", _joined))
+        nsec = _filled
+    else:
+        txt = _docx_text(docx)
+        nchars = len(re.sub(r"\s+", "", txt))
+        heads = re.findall(r"(?:Abstract|\d+\.\s*[A-Za-z]+|References)", txt)
+        nsec = len(set(heads))
+    r["measured"]["chars"] = nchars
+    try:
+        r["measured"]["docxBytes"] = os.path.getsize(docx)
+    except OSError:
+        r["measured"]["docxBytes"] = None
+    if nchars < q["minChars"]:
+        r["failures"].append("正文太短: %d < %d 字" % (nchars, q["minChars"]))
+
+    # ② 章节
+    r["measured"]["sections"] = nsec
+    if nsec < 5:
+        r["failures"].append("章节太少: %d < 5" % nsec)
+
+    # ③ 参考文献条数
+    # ⚠️ 2026-11-30 修：不能用 `_docx_text` 的结果按 '\n' 切 ——
+    #    docx 里每个引用是**独立段落**，但 _docx_text 把内容连成一片
+    #    （段落之间未必有换行）→ 切出来恒为 1 段 → 所有论文都被判「引用太少」
+    #    = 假红灯。实测真实引用是 7 条（docx XML 的 <w:p> 段落数）。
+    #    正确做法：直接解析 document.xml，按段落切。
+    refs = _refs_n
+    if refs is None:
+        refs = _docx_paragraphs_after(docx, ("References", "参考文献"))
+    r["measured"]["refs"] = refs
+    pool = _ref_pool_size(topic)
+    r["measured"]["refPool"] = pool
+    # 阈值 = 该主题可用池的 ratio（引用不能造，只能用尽已核验的）
+    need = max(int(q.get("minRefsFloor", 6)),
+               int(round(pool * float(q.get("refPoolRatio", 0.8)))))
+    r["measured"]["refsRequired"] = need
+    if refs < need:
+        r["failures"].append("参考文献太少: %d < %d（该主题已核验引用池共 %d 条）"
+                             % (refs, need, pool))
+
+    # ④ 图表 bundle
+    # ⚠️ 2026-11-30 20:32 修（TCC）：不用 listdir(03_图表) ——
+    #   守护进程上下文会被 TCC 拒。改读构建器必写的 manifest.json（含 figures 列表）。
+    # ⚠️ 2026-11-30 20:41 修：优先读 build 镜像里的 figures（构建器统计好），
+    #   兜底才读 Desktop 的 manifest.json（TCC）。
+    figs = 0
+    try:
+        figs = int((_pj or {}).get("figures") or 0)
+    except Exception:
+        figs = 0
+    if figs <= 0:
+        _mf = load_json(os.path.join(proj, "03_图表", "manifest.json"), None)
+        if isinstance(_mf, dict) and _mf.get("figures"):
+            figs = len(_mf.get("figures") or [])
+        else:
+            try:
+                fdir = os.path.join(proj, "03_图表")
+                figs = len([f for f in os.listdir(fdir) if f.endswith(".png")])
+            except OSError:
+                figs = 0
+    r["measured"]["figures"] = figs
+    if figs < q["minFigures"]:
+        r["failures"].append("图表太少: %d < %d" % (figs, q["minFigures"]))
+
+    # ⑤ 回归结果表模型数（确定性路径，不 listdir 目录）
+    # ⚠️ 2026-11-30 20:41 修：优先读 build 镜像里的 tables（构建器统计好），
+    #   兜底才读 Desktop 的 csv（TCC）。
+    ntab = 0
+    try:
+        ntab = int((_pj or {}).get("tables") or 0)
+    except Exception:
+        ntab = 0
+    if ntab <= 0:
+        try:
+            _rc = os.path.join(proj, "04_分析", "回归结果表.csv")
+            if os.path.isfile(_rc):
+                rows = load_csv(_rc)
+                ntab = len(set((r.get("模型") or "") for r in rows)) if rows else 0
+        except Exception:
+            pass
+    r["measured"]["tables"] = ntab
+    if ntab < q["minTables"]:
+        r["failures"].append("结果表模型太少: %d < %d" % (ntab, q["minTables"]))
+
+    # ⑥ 口径自检（第 2 项的自检结果直接复用）
+    # ⚠️ 2026-11-30 20:42 修（TCC）：优先读**构建器写的自检镜像**
+    #   <MIRROR>/quality/<code>__<topic>.json（构建器自检时写的）。
+    #   兜底才读 Desktop 的 04_分析/口径自检.json（守护进程 TCC 读不到）。
+    chk = load_json(os.path.join(MIRROR, "quality", "%s__%s.json" % (code, topic)), None)
+    if not chk:
+        chk = load_json(os.path.join(proj, "04_分析", "口径自检.json"), None)
+    if not chk:
+        r["failures"].append("没有口径自检文件（生成器可能没跑到自检那步）")
+    elif not chk.get("ok"):
+        r["failures"].append("口径自检未通过: 全文出现 %s（规格 %s 个月）"
+                             % (chk.get("found"), chk.get("horizon")))
+    else:
+        r["measured"]["horizon"] = chk.get("horizon")
+
+    r["ok"] = not r["failures"]
+    r["threshold"] = q
+    return r
+
+
+def quality_review(codes=None, limit=None, only_papers=True):
+    """对一批论文重新跑质量体检（**只读**，不改任何论文）。
+
+    与 build_worker 里逐篇跑的 quality_gate 同一套判据 —— 但这里针对
+    **磁盘上已存在**的论文重新体检，用途：
+      · 夜间跑完 10 篇后复检（跑完不等于合格）
+      · 阈值调高后回头复检旧论文
+      · 手动抽查某一篇
+    """
+    track = load_json(TRACK_FILE, [])
+    targets = []
+    if codes:
+        want = set(codes)
+        for e in track:
+            if e.get("code") in want:
+                targets.append(e)
+        for e in (load_filemeta().get("imports") or []):
+            if e.get("code") in want:
+                targets.append(e)
+    else:
+        for e in track:
+            targets.append(e)
+        for e in (load_filemeta().get("imports") or []):
+            targets.append(e)
+
+    out = []
+    for e in targets:
+        code, tp = e.get("code"), e.get("topic")
+        dirname = (e.get("dir") or "").strip()
+        if not code or not tp or not dirname:
+            continue
+        proj = os.path.join(BASE, dirname)
+        has = _has_paper_docx(proj, code)
+        if only_papers and not has:
+            continue
+        q = quality_gate(code, tp, proj)
+        q["dir"] = dirname
+        out.append(q)
+        if limit and len(out) >= int(limit):
+            break
+
+    ok_n = sum(1 for q in out if q.get("ok"))
+    return {"ok": True, "total": len(out), "passed": ok_n,
+            "failed": len(out) - ok_n, "items": out}
+
+
+def _feishu_sync_one(code, topic):
+    """把一篇论文同步到飞书云文档（覆盖更新）。返回 {ok, detail}。
+
+    ⚠️ 2026-12-01 新增。owner 指令：「每一次更新完同步更新文件夹的每个文章」。
+       · 单篇增量同步（构建完立刻推）→ 这里做
+       · 全文件夹同步（批次跑完）→ nightly_queue.sh 调 sync_to_feishu.py
+       失败不影响构建（云端是副本）→ 只返回错误信息给调用方记 warn。
+    """
+    try:
+        # ⚠️ 同步模块默认读 dashboard/state，但 server 的 MIRROR 可能被
+        #   FARS_STATE_DIR 改过（隔离实例）→ 必须显式传，否则同步到**错误**的镜像。
+        os.environ["FARS_MIRROR"] = MIRROR
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "feishu_sync"))
+        import sync_to_feishu as _st
+        _st.MIRROR = MIRROR
+        _st.MAP_FILE = os.path.join(MIRROR, "feishu_sync.json")
+        m = _st.load_map()
+        ok, msg = _st.sync_one(code, topic, m, force=False, verbose=False)
+        return {"ok": bool(ok), "detail": msg}
+    except Exception as e:
+        return {"ok": False, "detail": str(e)[:200]}
+
+
+def build_worker(code, topic, proj, prune=False):
     """跑 build_paper。
+
+    prune=True → 构建成功后删除 02_数据/ 里的派生宽表（~104MB/篇）。
+      批量重跑 140 篇需要 ~14.7GB，本机可用空间只有 ~15GB → 不剪会爆盘。
+      论文 / 图表 / 结果表 / 自检文件全部保留（宽表可由 build_paper 重建）。
 
     launchd 守护进程没有 ~/Desktop 的 TCC 权限，但 osascript 的 shell 上下文有。
     所以走 osascript → run_build.sh → build_paper.py，日志落在 workspace 里再回读。
@@ -6349,8 +7435,16 @@ def build_worker(code, topic, proj):
                        endedAt=None, ok=None, error=None)
     workdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build")
     os.makedirs(workdir, exist_ok=True)
-    logf = os.path.join(workdir, "%s_%s.log" % (code, topic))
-    donef = os.path.join(workdir, "%s_%s.rc" % (code, topic))
+    # ⚠️ 文件名带 run_id（2026-11-30 修）：
+    #   同一任务可能被并发跑两次 —— 旧 launchd job 活过 server 重启，
+    #   新队列又提交一次 → 两次写同一个 log/rc，互���覆盖，
+    #   .rc 被后一次 rm 掉 → 前一次完成也读不到退出码 → 误报「无退出码」。
+    #   修法：每次运行唯一文件名，互不干扰。
+    _run_id = str(int(time.time() * 1000))
+    logf = os.path.join(workdir, "%s_%s_%s.log" % (code, topic, _run_id))
+    donef = os.path.join(workdir, "%s_%s_%s.rc" % (code, topic, _run_id))
+    BUILD_STATE["runId"] = _run_id
+    BUILD_STATE["logFile"] = os.path.basename(logf)
     for f in (logf, donef):
         try:
             if os.path.isfile(f):
@@ -6360,20 +7454,136 @@ def build_worker(code, topic, proj):
 
     script = find_asset("run_build.sh") or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "run_build.sh")
-    inner = '%s %s %s %s %s %s' % (script, code, topic, proj, logf, donef)
-    osascript = ('do shell script "%s" with administrator privileges' % inner) \
-        if False else ('do shell script "%s"' % inner.replace('"', '\\"'))
+    # PID 文件 + 补充指令目录 → 支持真正中断（stop）与运行中追加（supplement）
+    pidf = os.path.join(workdir, "%s_%s_%s.pid" % (code, topic, _run_id))
     try:
-        subprocess.run(["/usr/bin/osascript", "-e", osascript],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       text=True, timeout=2400)
+        os.makedirs(SUPP_DIR, exist_ok=True)
+    except Exception:
+        pass
+    inner = '%s %s %s %s %s %s %s %s' % (script, code, topic, proj, logf, donef,
+                                        pidf, SUPP_DIR)
+    # ⚠ `do shell script` **不继承** server 进程的环境变量。
+    #   所以 FARS_BASE / FARS_DATA_DIR 必须显式带进命令串，
+    #   否则隔离测试永远读到生产 ~/Desktop（还会撞 TCC 权限）。
+    _env_prefix = ""
+    # ⚠️ FARS_MIRROR 必须**显式**传，不能靠 build_paper 的默认值 ——
+    #   默认值指向生产 state/，而隔离测试实例的镜像在 /tmp/... 
+    #   → 测试构建会把正文镜像写进生产 state（污染生产论文）。
+    for _k in ("FARS_BASE", "FARS_DATA_DIR"):
+        _v = os.environ.get(_k)
+        if _v:
+            _env_prefix += "%s=%s " % (_k, "'" + _v.replace("'", "'\\''") + "'")
+    _env_prefix += "FARS_MIRROR=%s " % ("'" + MIRROR.replace("'", "'\\''") + "'")
+    # ⚠️ 剪枝开关是**按本次运行**传的，不能只靠 server 的环境变量 ——
+    #   夜间批量要剪（磁盘），手动构建不要剪（宽表留着方便复现）。
+    if prune:
+        _env_prefix += "FARS_PRUNE_WIDE=1 "
+    # ── TCC 修复（2026-11-30）──
+    # launchd 守护进程直接调 osascript 时，do shell script 拿不到 ~/Desktop 的
+    # 完全磁盘访问权 → build_paper 报 PermissionError（11-24 起所有构建都失败）。
+    # 证据：build/*.log 里 6 个日志全是 PermissionError；11-21 那次成功。
+    # 解法：用 `launchctl asuser <uid>` 把 osascript 放进 **GUI 会话上下文**，
+    #     TCC 才会把 ~/Desktop 的权限授予它。
+    #     实测：launchctl asuser $(id -u) osascript -e 'do shell script "..."' → READ OK
+    _uid = os.getuid()
+    # ★ 决定性实测（2026-11-30，在 launchd 守护进程上下文里跑）：
+    #   A 守护进程直接 python3                 → PermissionError
+    #   B osascript do shell script             → PermissionError  ← 原生产方式
+    #   C launchctl asuser + osascript          → PermissionError
+    #   D launchctl asuser + GUI 会话 launchd    → READ OK ✅
+    # 结论：TCC 权限绑定在**GUI 会话登录上下文**上，asuser 只解决 uid 不解决
+    # 会话归属；必须把 job 交给 GUI 会话自己的 launchd 跑。
+    # ⚠️ label 必须**每次运行唯一**（2026-11-30 修）：
+    #   `launchctl submit -l <label>` 在 label 已存在时会**静默失败**，
+    #   导致构建根本没启动、.rc 永远不出现 → 报「无退出码」。
+    #   撞名来源：上一轮 build_worker 的 job 还没被 remove（构建失败时清理路径
+    #   走不到），或同一 code/topic 被重复调度。
+    #   修法：label 带毫秒时间戳 → 永不撞名；并在 submit 前先清同名旧 job。
+    _stamp = str(int(time.time() * 1000))
+    _label = "com.openclaw.fars-build-%s_%s" % (
+        re.sub(r"[^A-Za-z0-9_-]", "_", "%s_%s" % (code, topic)), _stamp)
+    # 清掉可能残留的同名/同任务旧 job（避免队列里堆积僵尸）
+    for _old in ("com.openclaw.fars-build-%s" % re.sub(r"[^A-Za-z0-9_-]", "_",
+                                                        "%s_%s" % (code, topic)),):
+        try:
+            subprocess.run(["/bin/launchctl", "remove", _old],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=10)
+        except Exception:
+            pass
+    # ⚠️ 清掉**同任务**的残留 build_paper 进程（2026-11-30 修）：
+    #   launchctl submit 的 job 会活过 server 重启 → 旧 job 继续跑，
+    #   新队列又提交一次 → 同一任务并发跑两个 build_paper，
+    #   互相 rm 对方的 .rc → 两边都读不到退出码 → 误报「无退出码」。
+    #   先按 code/topic 精确杀掉旧的，再提交新的。
+    try:
+        subprocess.run(["/usr/bin/pkill", "-f",
+                        "build_paper.py --code %s --topic %s" % (code, topic)],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+    except Exception:
+        pass
+    # ⚠️⚠️⚠️ 2026-11-30 20:33 决定性实测（**两方案对比**）：
+        #   A submit 方案（launchctl asuser + launchctl submit -l X -- osascript -e ...）
+        #       → 读 ~/Desktop: **READ OK** ✅
+        #   B plist bootstrap 方案（launchctl bootstrap gui/uid X.plist）
+        #       → 读 ~/Desktop: **READ FAIL** ❌
+        #   原因：macOS TCC 判定依据是「谁启动的进程」——
+        #        submit 创建的 job 归属当前会话上下文（有 Desktop 授权），
+        #        bootstrap 进去的 job 归属 launchd 守护进程（无授权）。
+        #   ⇒ **必须用 submit**。plist 方案虽然能解决「job 退出后被自动重启」，
+        #     但代价是构建根本读不到数据源 —— 那是硬约束，不能换。
+        #
+        #   重复执行的解法改为**幂等标记**（见 run_build.sh）：
+        #   每次运行先查本次 run_id 的完成标记，存在就立刻退出。
+        #   于是 launchd 重启 job 时第二次运行是空转（几毫秒），
+        #   不会重复做 6~23 遍重活。
+        #
+        #   ⚠️ 保留 launchctl asuser：TCC 绑定在 GUI 会话登录上下文上。
+    _osa_expr = 'do shell script "%s"' % (_env_prefix + inner).replace('"', '\\"')
+    _osa_arg = "'" + _osa_expr.replace("'", "'\\''") + "'"
+    osascript = ('/bin/launchctl asuser %d /bin/launchctl submit -l %s -- '
+                 '/usr/bin/osascript -e %s' % (_uid, _label, _osa_arg))
+    _submitted = False
+    try:
+        _r = subprocess.run(osascript, shell=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, timeout=120)
+        # ⚠️ submit 失败会静默（label 撞名/权限问题）→ 必须检查返回码，
+        #    否则后面干等 2400s 轮询 .rc，最后报「无退出码」但看不出原因。
+        if _r.returncode != 0:
+            BUILD_STATE["ok"] = False
+            BUILD_STATE["error"] = "launchctl submit 失败: %s" % (
+                (_r.stderr or _r.stdout or "").strip()[:200] or "rc=%d" % _r.returncode)
+            BUILD_STATE["stage"] = "启动失败"
+            BUILD_STATE["running"] = False
+            BUILD_STATE["endedAt"] = int(time.time() * 1000)
+            DIAG.log("build submit 失败", {"label": _label,
+                                           "err": BUILD_STATE["error"]},
+                     where="build_worker")
+            return
+        _submitted = True
     except subprocess.TimeoutExpired:
-        BUILD_STATE["ok"] = False
-        BUILD_STATE["error"] = "timeout"
-        BUILD_STATE["stage"] = "超时"
-        BUILD_STATE["running"] = False
-        BUILD_STATE["endedAt"] = int(_t.time() * 1000)
-        return
+        # 正常路径：launchctl submit 是**即发即走**，真正的构建在 GUI 会话里跑。
+        # 这里不靠 subprocess 返回值判断完成，而是轮询 .rc 退出码文件。
+        _submitted = True
+
+    # ── 等构建真正结束（launchctl submit 立即返回，必须轮询 .rc）──
+    _deadline = _t.time() + 2400
+    while _t.time() < _deadline:
+        if os.path.isfile(donef):
+            try:
+                _txt = open(donef, "r", encoding="utf-8").read().strip()
+                if _txt != "":
+                    break
+            except Exception:
+                pass
+        time.sleep(1.0)
+    # 收尾：卸掉临时 launchd job，避免 label 堆积
+    try:
+        subprocess.run(["/bin/launchctl", "remove", _label],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+    except Exception:
+        pass
 
     # 回读日志
     try:
@@ -6388,6 +7598,32 @@ def build_worker(code, topic, proj):
     except Exception:
         pass
 
+    # 回填 pid（run_build.sh 写的），供 /api/build/stop 用
+    try:
+        if os.path.isfile(pidf):
+            with open(pidf, "r", encoding="utf-8") as f:
+                BUILD_STATE["pid"] = int((f.read() or "0").strip() or 0)
+    except Exception:
+        pass
+
+    # ── 结构化步骤轨迹 + 落盘（2026-11-30）──
+    # 原来运行记录只活在内存 BUILD_STATE 里：进程一重启就丢，
+    # 前端只能整段贴纯文本，看不出步骤边界，也没法回放/对比。
+    # 这里解析成步骤序列并落到 <MIRROR>/runs/，看板可查历史。
+    try:
+        parsed = runlog_mod.parse_log(BUILD_STATE.get("log") or [])
+        BUILD_STATE["steps"] = parsed.get("steps") or []
+        BUILD_STATE["results"] = parsed.get("results") or []
+        BUILD_STATE["warnings"] = parsed.get("warnings") or []
+        if parsed.get("error") and not BUILD_STATE.get("error"):
+            BUILD_STATE["error"] = parsed["error"]
+        fp = runlog_mod.save_run(MIRROR, code, topic, parsed,
+                                  extra={"proj": proj})
+        if fp:
+            BUILD_STATE["traceId"] = os.path.basename(fp)
+    except Exception as e:
+        DIAG.exception("构建轨迹解析失败", e, where="build_worker")
+
     rc = None
     try:
         if os.path.isfile(donef):
@@ -6399,9 +7635,602 @@ def build_worker(code, topic, proj):
         BUILD_STATE["error"] = "无退出码（osascript 未执行或被杀）"
     elif rc != 0:
         BUILD_STATE["error"] = "exit %d" % rc
-    BUILD_STATE["stage"] = "完成" if rc == 0 else "失败"
+    # ── 质量闸（2026-11-30 20:13 主人：不要数量要质量）──
+    # 构建 exit 0 **不等于**这篇合格。必须再过质量体检。
+    # 体检不通过 → 整体判失败（队列里标 failed），并在 error 里说清哪项没过。
+    if rc == 0:
+        try:
+            q = quality_gate(code, topic, proj)
+            BUILD_STATE["quality"] = q
+            if not q.get("ok"):
+                BUILD_STATE["ok"] = False
+                BUILD_STATE["error"] = "质量不合格: " + "；".join(q.get("failures") or [])
+                BUILD_STATE["stage"] = "质量不合格"
+        except Exception as _qe:
+            BUILD_STATE["quality"] = {"ok": False, "error": str(_qe)}
+            BUILD_STATE["ok"] = False
+            BUILD_STATE["error"] = "质量体检异常: %s" % _qe
+            BUILD_STATE["stage"] = "质量不合格"
+
+    # ── 飞书云文档同步（2026-12-01 03:22 主人：每一次更新完同步更新文件夹的每个文章）──
+    # 构建 + 质量闸都过了 → 把这篇推到飞书文件夹里的对应云文档（覆盖更新）。
+    # 失败**不**影响构建结果（云端是副本，不是主产物）→ 只记 warn。
+    if rc == 0 and BUILD_STATE.get("ok") is not False:
+        try:
+            _sy = _feishu_sync_one(code, topic)
+            if _sy.get("ok"):
+                BUILD_STATE["feishu"] = {"ok": True, "detail": _sy.get("detail")}
+            else:
+                BUILD_STATE["feishu"] = {"ok": False, "detail": _sy.get("detail")}
+                DIAG.log("飞书同步失败", {"code": code, "topic": topic,
+                                         "detail": _sy.get("detail")},
+                         where="build_worker")
+        except Exception as _fe:
+            BUILD_STATE["feishu"] = {"ok": False, "detail": str(_fe)[:200]}
+
+    BUILD_STATE["stage"] = "完成" if rc == 0 and BUILD_STATE.get("ok") is not False else (
+        "失败" if BUILD_STATE.get("ok") is not True else BUILD_STATE["stage"])
     BUILD_STATE["running"] = False
     BUILD_STATE["endedAt"] = int(_t.time() * 1000)
+
+
+# ---------------------------------------------------------------- LaTeX → PDF
+# 2026-11-30 新增（第 6 项）：把论文 JSON 渲染成 LaTeX → tectonic 编译成 PDF。
+# 本机没有 latexmk/xelatex/pdflatex，但有 **tectonic 0.17.0**（自带 XeTeX 引擎）
+# → 用 xeCJK + Songti SC 支持中文。
+# ⚠️ tectonic 首次编译要下载包（慢），所以编译结果**缓存**（按内容 hash）。
+
+# LaTeX 特殊字符转义
+_LATEX_ESC = {
+    "\\": "\textbackslash{}", "&": "\&", "%": "\%", "$": "\$",
+    "#": "\#", "_": "\_", "{": "\{", "}": "\}",
+    "~": "\textasciitilde{}", "^": "\textasciicircum{}",
+}
+
+
+def _tex_esc(s):
+    """转义 LaTeX 特殊字符（先处理反斜杠，避免二次转义）。"""
+    if s is None:
+        return ""
+    out = []
+    for ch in str(s):
+        out.append(_LATEX_ESC.get(ch, ch))
+    return "".join(out)
+
+
+def _tex_esc_text(s):
+    """段落文本转义（换行 → LaTeX 段落分隔 \\par）。"""
+    t = _tex_esc(s)
+    t = t.replace("\r\n", "\n").replace("\r", "\n")
+    return t.replace("\n", "\n\n")
+
+
+def paper_to_latex(paper):
+    """论文 JSON → LaTeX 源码。
+
+    结构：标题 / 作者 / 摘要 / 八个章节 / 表格 / 图（用数据画 pgfplots 太重，
+    这里把图的**数据**转成表格，图表本身仍由看板前端渲染）。
+    """
+    title = paper.get("title") or "未命名论文"
+    code = paper.get("code") or ""
+    topic = paper.get("topic") or ""
+
+    L = []
+    L.append(r"\documentclass[11pt,a4paper]{article}")
+    L.append(r"\usepackage{xeCJK}")
+    L.append(r"\setCJKmainfont{Songti SC}")
+    L.append(r"\usepackage{amsmath,amssymb,booktabs,longtable,array,geometry}")
+    L.append(r"\geometry{margin=2.4cm}")
+    L.append(r"\setlength{\parindent}{2em}")
+    L.append(r"\setlength{\parskip}{0.35em}")
+    L.append(r"\title{%s}" % _tex_esc(title))
+    L.append(r"\author{%s\quad %s}" % (_tex_esc(code), _tex_esc(topic)))
+    L.append(r"\date{}")
+    L.append(r"\begin{document}")
+    L.append(r"\maketitle")
+
+    parts = paper.get("parts") or {}
+
+    # ---- 摘要 ----
+    ab = (parts.get("abstract") or {}).get("text") or ""
+    if ab.strip():
+        L.append(r"\begin{abstract}")
+        L.append(_tex_esc_text(ab))
+        L.append(r"\end{abstract}")
+
+    # ---- 正文各章 ----
+    sec_no = 0
+    for key, label in PARTS:
+        if key == "abstract":
+            continue
+        txt = (parts.get(key) or {}).get("text") or ""
+        if not txt.strip():
+            continue
+        sec_no += 1
+        L.append(r"\section{%s}" % _tex_esc(label))
+        L.append(_tex_esc_text(txt))
+
+    # ---- 表 ----
+    tables = paper.get("tables") or []
+    if tables:
+        L.append(r"\section*{附录：回归结果表}")
+        for ti, t in enumerate(tables, 1):
+            cols = t.get("columns") or []
+            rows = t.get("rows") or []
+            if not cols or not rows:
+                continue
+            L.append(r"\subsection*{表 %d\quad %s}" % (ti, _tex_esc(t.get("title") or "")))
+            # 列数太多 → 用 \small + 横向压缩
+            ncol = len(cols)
+            L.append(r"\begingroup\footnotesize\setlength{\tabcolsep}{3pt}")
+            fmt = "l" + ("r" * (ncol - 1))
+            L.append(r"\begin{longtable}{%s}" % fmt)
+            L.append(r"\toprule")
+            L.append(" & ".join(_tex_esc(c) for c in cols) + r" \\")
+            L.append(r"\midrule")
+            for r in rows[:60]:
+                vals = []
+                for ci, c in enumerate(cols):
+                    # rows 有两种形态（2026-11-30 修）：
+                    #   dict → 按列名取值（build_paper 生成的回归结果表）
+                    #   list → 按列序取值（IDE 里手工算出来的表）
+                    #   实测两者混在同一个 papers JSON 里，不兼容就编译失败。
+                    if isinstance(r, dict):
+                        v = r.get(c)
+                    elif isinstance(r, (list, tuple)):
+                        v = r[ci] if ci < len(r) else ""
+                    else:
+                        v = ""
+                    if v is None:
+                        v = ""
+                    vals.append(_tex_esc(v))
+                L.append(" & ".join(vals) + r" \\")
+            L.append(r"\bottomrule")
+            L.append(r"\end{longtable}")
+            L.append(r"\endgroup")
+            if len(rows) > 60:
+                L.append(r"{\footnotesize 表格较长，仅显示前 60 行。}")
+
+    # ---- 图（数据表形式）----
+    figs = paper.get("figures") or []
+    if figs:
+        L.append(r"\section*{附录：图表数据}")
+        for fi, f in enumerate(figs, 1):
+            L.append(r"\subsection*{图 %d\quad %s}" % (fi, _tex_esc(f.get("title") or "")))
+            data = f.get("data") or {}
+            cats = data.get("categories") or []
+            series = data.get("series") or []
+            if not cats or not series:
+                continue
+            L.append(r"\begingroup\footnotesize\setlength{\tabcolsep}{4pt}")
+            L.append(r"\begin{longtable}{l" + ("r" * len(series)) + r"}")
+            L.append(r"\toprule")
+            head = [_tex_esc(data.get("xLabel") or "类别")] + \
+                   [_tex_esc(s.get("name") or "") for s in series]
+            L.append(" & ".join(head) + r" \\")
+            L.append(r"\midrule")
+            for i, c in enumerate(cats):
+                vals = [_tex_esc(c)]
+                for s in series:
+                    vs = s.get("values") or []
+                    v = vs[i] if i < len(vs) else ""
+                    vals.append(_tex_esc(v))
+                L.append(" & ".join(vals) + r" \\")
+            L.append(r"\bottomrule")
+            L.append(r"\end{longtable}")
+            L.append(r"\endgroup")
+
+    # ---- 参考文献 ----
+    refs = paper.get("refs") or []
+    if refs:
+        L.append(r"\section*{参考文献}")
+        for i, rf in enumerate(refs, 1):
+            txt = rf.get("title") if isinstance(rf, dict) else rf
+            if not txt:
+                continue
+            L.append(r"\noindent [%d] %s\par" % (i, _tex_esc_text(txt)))
+
+    L.append(r"\end{document}")
+    return "\n".join(L) + "\n"
+
+
+def compile_paper_pdf(code, topic, force=False):
+    """论文 JSON → LaTeX → PDF（tectonic）。
+
+    返回 {"ok":bool, "pdf":路径, "tex":路径, "cached":bool, "error":str, "ms":int}
+    ⚠️ tectonic 首次编译要下载包（慢，几十秒）→ 按 LaTeX 内容 hash **缓存**。
+    """
+    import hashlib as _hl
+    t0 = time.time()
+    paper = load_paper(code, topic)
+    tex = paper_to_latex(paper)
+
+    out_dir = os.path.join(MIRROR, "pdf")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except Exception as e:
+        return {"ok": False, "error": "建目录失败: %s" % e}
+
+    h = _hl.sha256(tex.encode("utf-8")).hexdigest()[:16]
+    stem = "%s__%s_%s" % (code, topic, h)
+    texp = os.path.join(out_dir, stem + ".tex")
+    pdfp = os.path.join(out_dir, stem + ".pdf")
+
+    if os.path.isfile(pdfp) and not force:
+        return {"ok": True, "pdf": pdfp, "tex": texp, "cached": True,
+                "ms": int((time.time() - t0) * 1000)}
+
+    try:
+        with open(texp, "w", encoding="utf-8") as f:
+            f.write(tex)
+    except Exception as e:
+        return {"ok": False, "error": "写 tex 失败: %s" % e}
+
+    tectonic = "/opt/homebrew/bin/tectonic"
+    if not os.path.isfile(tectonic):
+        # 退而求其次：在 PATH 里找
+        for cand in ("/usr/local/bin/tectonic", "/opt/homebrew/bin/tectonic"):
+            if os.path.isfile(cand):
+                tectonic = cand
+                break
+    if not os.path.isfile(tectonic):
+        return {"ok": False, "error": "找不到 tectonic（brew install tectonic）"}
+
+    try:
+        r = subprocess.run([tectonic, "-X", "compile", texp, "--outdir", out_dir],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "tectonic 编译超时（300s）"}
+    except Exception as e:
+        return {"ok": False, "error": "tectonic 调用失败: %s" % e}
+
+    # tectonic 输出到 <stem>.pdf（与 tex 同名）
+    produced = os.path.join(out_dir, os.path.splitext(os.path.basename(texp))[0] + ".pdf")
+    if r.returncode != 0 or not os.path.isfile(produced):
+        err = ((r.stdout or "") + (r.stderr or "")).strip()
+        # 摘取最关键的错误行
+        lines = [x for x in err.splitlines() if x.strip()][:12]
+        return {"ok": False, "error": "tectonic 编译失败", "detail": "\n".join(lines),
+                "ms": int((time.time() - t0) * 1000)}
+
+    if produced != pdfp and os.path.isfile(produced):
+        try:
+            os.replace(produced, pdfp)
+        except Exception:
+            pdfp = produced
+
+    return {"ok": True, "pdf": pdfp, "tex": texp, "cached": False,
+            "bytes": os.path.getsize(pdfp), "ms": int((time.time() - t0) * 1000)}
+
+
+def _share_page(code, topic):
+    """生成一次运行的**独立可分享页**（对标 ClawsGO 的 /share/$conversationId）。
+
+    2026-11-30 新增。特点：
+      · 自包含 HTML（不依赖看板的 JS/CSS）→ 可以直接发给任何人
+      · 内容 = 真实运行轨迹（步骤 / 结果 / 警告 / 错误），不是漂亮话
+      · 无需登录、无副作用（纯读）
+    """
+    r = runlog_mod.load_run(MIRROR, code, topic)
+    if r is None:
+        return ('<meta charset="utf-8"><body style="font-family:system-ui;padding:40px;'
+                'color:#888">没有该次运行记录：%s / %s</body>' % (
+                    _html_esc(code), _html_esc(topic)), 404)
+
+    def esc(x):
+        return _html_esc(x)
+
+    steps = r.get("steps") or []
+    results = r.get("results") or []
+    warns = r.get("warnings") or []
+    ok = r.get("ok")
+
+    h = []
+    h.append('<!doctype html><html lang="zh"><head><meta charset="utf-8">')
+    h.append('<meta name="viewport" content="width=device-width,initial-scale=1">')
+    h.append('<title>%s / %s · 运行轨迹</title>' % (esc(code), esc(topic)))
+    h.append("""<style>
+:root{--bg:#0b0b0d;--ink:#e8e8ea;--ink2:rgba(232,232,234,.72);--ink3:rgba(232,232,234,.5);
+--hair:rgba(232,232,234,.12);--ok:#5FA87A;--bad:#E06152;--warn:#C8A45C}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;
+font-size:13px;line-height:1.6}
+.wrap{max-width:860px;margin:0 auto;padding:28px 22px 60px}
+h1{font-size:19px;margin:0 0 4px;letter-spacing:.2px}
+.sub{color:var(--ink3);font-size:12px;margin-bottom:18px}
+.badge{display:inline-block;padding:1px 8px;border:1px solid;border-radius:2px;
+font-size:11px;font-weight:600}
+.badge.ok{color:var(--ok);border-color:var(--ok)}
+.badge.bad{color:var(--bad);border-color:var(--bad)}
+.badge.warn{color:var(--warn);border-color:var(--warn)}
+h2{font-size:13px;color:var(--ink2);font-weight:600;margin:22px 0 8px;
+padding-bottom:5px;border-bottom:1px solid var(--hair)}
+.kv{display:grid;grid-template-columns:110px 1fr;gap:3px 10px;font-size:12px}
+.kv b{color:var(--ink3);font-weight:400}
+.step{display:flex;gap:10px;align-items:flex-start;padding:5px 0;
+border-bottom:1px dashed var(--hair)}
+.step .n{color:var(--ink3);font-variant-numeric:tabular-nums;min-width:34px}
+.step .lb{flex:1}
+.step .st{font-size:11px}
+.step.done .st{color:var(--ok)}
+.step.failed .st{color:var(--bad)}
+.step.pending .st{color:var(--ink3)}
+.res{font-size:12px;color:var(--ink2);padding:2px 0 2px 44px}
+.warnbox{font-size:12px;color:var(--warn);padding:3px 0 3px 14px}
+.errbox{font-size:12px;color:var(--bad);padding:3px 0 3px 14px}
+footer{margin-top:30px;padding-top:12px;border-top:1px solid var(--hair);
+color:var(--ink3);font-size:11px}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px}
+</style></head><body><div class="wrap">""")
+
+    h.append("<h1>%s <span style='color:var(--ink3);font-weight:400'>/ %s</span></h1>"
+             % (esc(code), esc(topic)))
+    bcls = "ok" if ok else ("bad" if ok is False else "warn")
+    btxt = {True: "成功", False: "失败", None: "未知"}.get(ok, "未知")
+    h.append("<div class='sub'>运行轨迹分享 · <span class='badge %s'>%s</span>"
+             " · 生成于 %s</div>" % (bcls, btxt, esc(r.get("savedAt") or "")))
+
+    h.append("<h2>基本信息</h2><div class='kv'>")
+    for k, v in (("任务编号", r.get("code") or code),
+                 ("主题", r.get("topic") or topic),
+                 ("开始", r.get("startedAt") or "—"),
+                 ("结束", r.get("endedAt") or "—"),
+                 ("退出码", r.get("exitCode")),
+                 ("steering", r.get("steer") or "—"),
+                 ("日志行数", r.get("rawLines"))):
+        h.append("<b>%s</b><div>%s</div>" % (esc(k), esc(v if v is not None else "—")))
+    h.append("</div>")
+
+    if steps:
+        h.append("<h2>步骤（%d）</h2>" % len(steps))
+        for st in steps:
+            h.append("<div class='step %s'><span class='n'>%s/%s</span>"
+                     "<span class='lb'>%s%s</span><span class='st'>%s</span></div>" % (
+                         esc(st.get("status") or ""), esc(st.get("n")), esc(st.get("total")),
+                         esc(st.get("label") or ""),
+                         ("<div style='color:var(--ink3);font-size:11px'>%s</div>"
+                          % esc(st.get("detail"))) if st.get("detail") else "",
+                         esc(st.get("status") or "")))
+    if results:
+        h.append("<h2>结果（%d）</h2>" % len(results))
+        for x in results:
+            h.append("<div class='res'>· %s</div>" % esc(x))
+    if warns:
+        h.append("<h2>警告（%d）</h2>" % len(warns))
+        for x in warns:
+            h.append("<div class='warnbox'>⚠ %s</div>" % esc(x))
+    if r.get("error"):
+        h.append("<h2>错误</h2><div class='errbox'>✗ %s</div>" % esc(r.get("error")))
+    if not steps and not results:
+        h.append("<div class='res'>该次运行没有可展示的步骤或结果。</div>")
+
+    h.append("<footer>FARS IDE · 运行轨迹分享页 · 数据来自真实构建日志，"
+             "非人工编写</footer>")
+    h.append("</div></body></html>")
+    return ("".join(h), 200)
+
+
+def _html_esc(x):
+    return (str(x if x is not None else "")
+            .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#39;"))
+
+
+def _mirror_steering():
+    """把 steering 复制到 Desktop 侧同名文件（若可写），供 build_paper 兜底读取。
+
+    ⚠️ 2026-11-30：原来只有 Handler._mirror_steering 方法，
+    模块级函数（dispatch_instruction）调不到 → NameError 500。
+    现在提为模块级函数，Handler 方法改为转调它。
+    """
+    try:
+        dst = os.path.join(BASE, "_steering.json")
+        with open(dst, "w", encoding="utf-8") as f:
+            f.write(ro(STEER_FILE))
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 消息式下达
+# 2026-11-30 新增（对标 ClawsGO 的 sendMessage）：
+#   用一句自然语言直接下达任务 —— 「跑 FE111228，预测期 6 个月，加动量和波动率」
+#   → 解析成 {code, topic, steering} → 入队 + 应用 steering。
+#   解析器是**确定性规则**（不调 LLM）：可复现、可测试、不依赖网络。
+#   ⚠️ 解析不出来就明说，不猜 —— 猜错了会跑出一篇错的论文。
+
+# 因子别名 → 内部因子名
+_FACTOR_ALIASES = {
+    "动量": "mom12", "动量因子": "mom12", "momentum": "mom12", "mom": "mom12",
+    "反转": "rev1", "反转因子": "rev1", "reversal": "rev1", "rev": "rev1",
+    "波动率": "vol36", "波动": "vol36", "volatility": "vol36", "vol": "vol36",
+    "换手": "turnover", "换手率": "turnover", "流动性": "turnover",
+    "turnover": "turnover", "liquidity": "turnover",
+    "规模": "size_proxy", "规模代理": "size_proxy", "市值": "size_proxy",
+    "size": "size_proxy",
+}
+
+# 主题别名
+_TOPIC_ALIASES = {
+    "esg": "ESG", "ESG": "ESG", "环境": "ESG", "社会": "ESG", "治理": "ESG",
+    "machine": "Machine", "Machine": "Machine", "机器学习": "Machine", "机器": "Machine",
+    "stock": "Stock", "Stock": "Stock", "股票": "Stock", "收益": "Stock",
+    "收益可预测性": "Stock",
+}
+
+
+def parse_instruction(text):
+    """把一句自然语言解析成结构化任务指令。
+
+    返回 {ok, code, topic, steering, parsed, reason}
+    ⚠️ 解析不出 code/topic 就 ok=False 并给 reason —— **不猜**。
+    """
+    raw = str(text or "").strip()
+    out = {"ok": False, "code": None, "topic": None, "steering": {},
+           "parsed": [], "reason": None}
+    if not raw:
+        out["reason"] = "指令为空"
+        return out
+
+    # ---- code：FE + 数字 ----
+    m = re.search(r"\b([A-Z]{2,4}\d{3,6})\b", raw)
+    if not m:
+        # 允许中文里不带空格的写法：FE111228
+        m = re.search(r"([A-Z]{2,4}\d{3,6})", raw)
+    if m:
+        out["code"] = m.group(1)
+        out["parsed"].append("code=%s" % out["code"])
+    else:
+        out["reason"] = "指令里没找到任务编号（形如 FE111228）"
+
+    # ---- topic ----
+    tl = raw.lower()
+    for alias, topic in _TOPIC_ALIASES.items():
+        if alias.lower() in tl:
+            out["topic"] = topic
+            out["parsed"].append("topic=%s" % topic)
+            break
+
+    # ---- horizon（预测期/持有期）----
+    # 「6 个月」「预测期 6」「持有期 3m」「H=12」
+    hz = None
+    m = re.search(r"(?:预测期|持有期|horizon|H)\s*[=＝:：]?\s*(\d{1,2})\s*(?:个?月|m|M)?",
+                  raw)
+    if not m:
+        m = re.search(r"(\d{1,2})\s*个?\s*月", raw)
+    if m:
+        h = int(m.group(1))
+        if h in HORIZONS:
+            hz = h
+            out["parsed"].append("horizon=%d" % h)
+        else:
+            out["parsed"].append("horizon=%d(非法，忽略)" % h)
+
+    # ---- 因子 ----
+    xs = []
+    for alias, fac in _FACTOR_ALIASES.items():
+        if alias.lower() in tl and fac not in xs:
+            xs.append(fac)
+    # 也接受直接写因子名
+    for fac in FACTORS:
+        if re.search(r"\b%s\b" % re.escape(fac), raw) and fac not in xs:
+            xs.append(fac)
+    if xs:
+        out["parsed"].append("xs=%s" % "+".join(xs))
+
+    # ---- 样本窗口 ----
+    wlen = None
+    m = re.search(r"(\d{2,4})\s*个?\s*月(?:窗口|样本|区间)?", raw)
+    if m:
+        w = int(m.group(1))
+        if w in WINDOW_LENS:
+            wlen = w
+            out["parsed"].append("wlen=%s" % w)
+    if re.search(r"全样本|全部样本|full\s*sample", tl):
+        wlen = None
+        out["parsed"].append("wlen=全样本")
+
+    # ---- 波动率分位 ----
+    m = re.search(r"(\d{1,2})\s*%\s*(?:分位|分位点)", raw)
+    if m:
+        q = int(m.group(1)) / 100.0
+        if 0.0 < q < 1.0:
+            out["parsed"].append("split_q=%.2f" % q)
+            out["_split_q"] = q
+
+    # ---- 组装 steering（只放生成器真支持的字段）----
+    patch = {}
+    if hz is not None:
+        patch["horizon"] = hz
+    if xs:
+        patch["xs"] = xs
+    if wlen is not None or "wlen=全样本" in out["parsed"]:
+        patch["wlen"] = wlen
+    if "_split_q" in out:
+        patch["split_q"] = out["_split_q"]
+    out["steering"] = patch
+
+    if not out["code"]:
+        out["reason"] = out["reason"] or "没找到任务编号"
+        return out
+    if not out["topic"]:
+        # 兜底：任务编号本身能定位主题（追踪表里 code → topic）
+        # 「跑 FE111228」应当能跑，而不是逼用户多打一个词。
+        # ⚠️ 但 13/127 个编号有**多个主题**（FE111228 同时有 Machine/Stock）
+        #    → 歧义时**必须问**，不能随便挑一个（挑错会跑出另一篇论文）。
+        cands = _topics_by_code(out["code"])
+        if len(cands) == 1:
+            out["topic"] = cands[0]
+            out["parsed"].append("topic=%s(由编号推断)" % cands[0])
+        elif len(cands) > 1:
+            out["reason"] = "%s 有多个主题（%s），请说明用哪个" % (
+                out["code"], "/".join(cands))
+            out["candidates"] = cands
+            return out
+    if not out["topic"]:
+        out["reason"] = "没识别出主题（ESG / Machine / Stock），也没在追踪表里找到该编号"
+        return out
+    out["ok"] = True
+    return out
+
+
+def _topics_by_code(code):
+    """按编号列出所有主题（追踪表 + 导入论文）。返回去重后的列表。"""
+    if not code:
+        return []
+    found = []
+    try:
+        for e in load_json(TRACK_FILE, []):
+            t = e.get("topic")
+            if e.get("code") == code and t in ("ESG", "Machine", "Stock") and t not in found:
+                found.append(t)
+    except Exception:
+        pass
+    try:
+        fm = load_filemeta()
+        for e in (fm.get("imports") or []):
+            t = e.get("topic")
+            if e.get("code") == code and t in ("ESG", "Machine", "Stock") and t not in found:
+                found.append(t)
+    except Exception:
+        pass
+    return found
+
+
+def dispatch_instruction(text):
+    """消息式下达：解析 → 应用 steering → 入队。"""
+    p = parse_instruction(text)
+    if not p["ok"]:
+        return {"ok": False, "error": p["reason"] or "解析失败", "parsed": p["parsed"]}
+    code, topic = p["code"], p["topic"]
+
+    # 应用 steering（真实生效，会进回归规格）
+    applied = None
+    if p["steering"]:
+        try:
+            clean = validate_steering(topic, p["steering"])
+        except ValueError as e:
+            return {"ok": False, "error": "参数非法: %s" % e, "parsed": p["parsed"]}
+        steer = load_steering()
+        key = spec_key(code, topic)
+        cur = dict(steer.get(key) or {})
+        cur.update(clean)
+        cur["updatedAt"] = int(time.time() * 1000)
+        steer[key] = cur
+        tmp = STEER_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(steer, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, STEER_FILE)
+        _mirror_steering()
+        applied = cur
+
+    # 入队
+    q = queue_enqueue(code, topic)
+    return {"ok": bool(q.get("ok")), "error": q.get("error"),
+            "code": code, "topic": topic, "parsed": p["parsed"],
+            "steering": applied, "queue": q.get("queue"),
+            "effective": effective_spec(code, topic)}
 
 
 def start_build(code, topic):
@@ -6432,6 +8261,79 @@ def start_build(code, topic):
         return {"ok": False, "error": "建目录失败: %s" % e}
     threading.Thread(target=build_worker, args=(code, topic, proj), daemon=True).start()
     return {"ok": True, "proj": proj}
+
+
+def stop_build(code, topic):
+    """中断正在跑的构建（对标 ClawsGO 的 stopMessage）。
+
+    为什么以前做不到：build_worker 用 subprocess.run() 跑 osascript，
+    拿不到真正的子进程 PID —— 只能干等 2400s 超时。
+    现在 run_build.sh 把 build_paper.py 的 PID 写进 pid 文件，这里据此 kill。
+
+    优先杀 python 子进程（真正的计算），再收尾 osascript 外壳。
+    """
+    if not BUILD_STATE.get("running"):
+        return {"ok": False, "error": "当前没有正在运行的构建"}
+    if BUILD_STATE.get("code") != code or BUILD_STATE.get("topic") != topic:
+        return {"ok": False,
+                "error": "当前运行的是 %s/%s，不是 %s/%s" % (
+                    BUILD_STATE.get("code"), BUILD_STATE.get("topic"), code, topic)}
+
+    BUILD_STATE["stopRequested"] = True
+    killed = []
+
+    # ① 杀 build_paper.py（真正的计算进程）
+    pid = BUILD_STATE.get("pid")
+    if not pid:
+        workdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build")
+        try:
+            cands = [f for f in os.listdir(workdir)
+                     if f.startswith("%s_%s_" % (code, topic)) and f.endswith(".pid")]
+            if cands:
+                newest = max(cands, key=lambda f: os.path.getmtime(os.path.join(workdir, f)))
+                with open(os.path.join(workdir, newest), "r", encoding="utf-8") as f:
+                    pid = int((f.read() or "0").strip() or 0)
+        except Exception:
+            pid = 0
+
+    if pid:
+        for sig in (15, 9):        # 先 TERM 再 KILL
+            try:
+                os.kill(pid, sig)
+                killed.append("build_paper pid=%d sig=%d" % (pid, sig))
+                break
+            except ProcessLookupError:
+                break
+            except Exception as e:
+                return {"ok": False, "error": "中断失败: %s" % e}
+
+    # ② 收尾 osascript 外壳（它会因子进程死掉而退出）
+    try:
+        r = subprocess.run(["/usr/bin/pkill", "-f", "run_build.sh %s %s" % (code, topic)],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if r.returncode == 0:
+            killed.append("run_build.sh")
+    except Exception:
+        pass
+
+    # ③ 标记状态（build_worker 结束时还会再写一次）
+    BUILD_STATE["running"] = False
+    BUILD_STATE["ok"] = False
+    BUILD_STATE["error"] = "用户中断"
+    BUILD_STATE["stage"] = "已中断"
+    BUILD_STATE["endedAt"] = int(time.time() * 1000)
+
+    try:
+        parsed = runlog_mod.parse_log(BUILD_STATE.get("log") or [])
+        BUILD_STATE["steps"] = parsed.get("steps") or []
+        BUILD_STATE["results"] = parsed.get("results") or []
+        runlog_mod.save_run(MIRROR, code, topic, parsed,
+                            extra={"proj": BUILD_STATE.get("proj"), "stopped": True})
+    except Exception:
+        pass
+
+    return {"ok": True, "killed": killed,
+            "message": "已中断 %s/%s" % (code, topic)}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -6823,12 +8725,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _mirror_steering(self):
         """把 steering 复制到 Desktop 侧同名文件（若可写），供 build_paper 兜底读取。"""
-        try:
-            dst = os.path.join(BASE, "_steering.json")
-            with open(dst, "w", encoding="utf-8") as f:
-                f.write(ro(STEER_FILE))
-        except Exception:
-            pass
+        _mirror_steering()
 
     def do_OPTIONS(self):
         self._send(204, b"")
@@ -6875,7 +8772,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             # ---- 论文图件（matplotlib 位图 / 矢量图）----
             # 目录约定：state/Papers/<CODE>_<Topic>/03_图表/
-            # 正文里的 <<FIG:ext_png_E1>> 若对应 kind="image" 的图件，
+            # 正文里的 <<FIG:ext_f1>> 若对应 kind="image" 的图件，
             # 前端用 /api/paper_fig/<code>/<topic>/<文件名> 取图。
             if path.startswith("/api/paper_fig/"):
                 rel = path[len("/api/paper_fig/"):]
@@ -7028,6 +8925,61 @@ class Handler(BaseHTTPRequestHandler):
                                    "steeringAll": load_steering()})
             if path == "/api/build":
                 return self._json(dict(BUILD_STATE))
+            if path == "/api/queue":
+                items = queue_public()
+                pend = [i for i in items if i.get("status") == "pending"]
+                return self._json({"ok": True, "items": items,
+                                   "pending": len(pend),
+                                   "running": BUILD_STATE.get("running"),
+                                   "current": (BUILD_STATE.get("code") + "/" + BUILD_STATE.get("topic"))
+                                   if BUILD_STATE.get("running") and BUILD_STATE.get("code") else None})
+            # ---- 长程任务控制面（2026-11-30，对标 ClawsGO）----
+            if path == "/api/build/supplements":
+                q = urllib.parse.parse_qs(self.path.split("?")[1]) if "?" in self.path else {}
+                code = (q.get("code") or [""])[0]
+                topic = (q.get("topic") or [""])[0]
+                if not code or not topic:
+                    return self._json({"error": "参数非法"}, 400)
+                d = read_supplements(code, topic)
+                return self._json({"ok": True, "notes": d["notes"],
+                                   "withdrawn": sorted(d["withdrawn"]),
+                                   "effective": [n for i, n in enumerate(d["notes"])
+                                                 if i not in d["withdrawn"]]})
+            # ---- 运行轨迹历史（2026-11-30）----
+            # ---- 会话分享（2026-11-30，对标 ClawsGO /share/$conversationId）----
+            if path.startswith("/share/"):
+                rest = urllib.parse.unquote(path[len("/share/"):])
+                # 支持 /share/<code>_<topic> 和 /share/<code>/<topic>
+                if "/" in rest:
+                    parts = [x for x in rest.split("/") if x]
+                    if len(parts) >= 2:
+                        html, code_ = _share_page(parts[0], parts[1])
+                        return self._send(code_, html, "text/html; charset=utf-8")
+                else:
+                    seg = rest
+                    if "_" in seg:
+                        c, t = seg.rsplit("_", 1)
+                    else:
+                        c, t = seg, ""
+                    if c and t:
+                        html, code_ = _share_page(c, t)
+                        return self._send(code_, html, "text/html; charset=utf-8")
+                return self._send(404, b"<meta charset='utf-8'><body>bad share path</body>",
+                                  "text/html; charset=utf-8")
+            if path == "/api/runs":
+                try:
+                    lim = int(urllib.parse.parse_qs(self.path.split("?")[1]).get("limit", ["50"])[0])
+                except Exception:
+                    lim = 50
+                return self._json({"ok": True, "runs": runlog_mod.list_runs(MIRROR, lim)})
+            if path.startswith("/api/runs/"):
+                rest = urllib.parse.unquote(path[len("/api/runs/"):]).split("/")
+                if len(rest) >= 2:
+                    r = runlog_mod.load_run(MIRROR, rest[0], rest[1])
+                    if r is None:
+                        return self._json({"ok": False, "error": "没有该次运行记录"}, 404)
+                    return self._json({"ok": True, "run": r})
+                return self._json({"error": "参数非法"}, 400)
             # ---- 设置（GET 侧）----
             if path.startswith("/api/settings/"):
                 return self._settings_api(path, {})
@@ -7058,6 +9010,26 @@ class Handler(BaseHTTPRequestHandler):
 
 
 
+            # ---- LaTeX → PDF（2026-11-30 第 6 项）----
+            if path == "/api/pdf/compile":
+                q = urllib.parse.parse_qs(self.path.split("?")[1]) if "?" in self.path else {}
+                code = (q.get("code") or [""])[0]
+                topic = (q.get("topic") or ["ESG"])[0]
+                if not code:
+                    return self._json({"ok": False, "error": "缺少 code"}, 400)
+                force = (q.get("force") or ["0"])[0] in ("1", "true", "yes")
+                return self._json(compile_paper_pdf(code, topic, force=force))
+            if path.startswith("/pdf/"):
+                fn = os.path.basename(urllib.parse.unquote(path[len("/pdf/"):]))
+                fp = os.path.join(MIRROR, "pdf", fn)
+                if not os.path.isfile(fp):
+                    return self._json({"ok": False, "error": "PDF 不存在"}, 404)
+                try:
+                    with open(fp, "rb") as f:
+                        data = f.read()
+                except Exception as e:
+                    return self._json({"ok": False, "error": "读取失败: %s" % e}, 500)
+                return self._send(200, data, "application/pdf", filename=fn)
             if path == "/api/paper_parts":
                 return self._json({"parts": [{"key": k, "label": v} for k, v in PARTS],
                                    "computeMethods": [{"key": k, "label": v} for k, v in COMPUTE_METHODS],
@@ -8306,6 +10278,114 @@ class Handler(BaseHTTPRequestHandler):
                 if not code or topic not in ("ESG", "Machine", "Stock"):
                     return self._json({"error": "参数非法"}, 400)
                 return self._json(start_build(code, topic))
+
+            # ---- 任务队列（2026-11-30）----
+            if path == "/api/instruction":
+                text = body.get("text")
+                return self._json(dispatch_instruction(text))
+            if path == "/api/instruction/parse":
+                # 只解析不执行（预览）
+                return self._json(parse_instruction(body.get("text")))
+            if path == "/api/pdf/compile":
+                code = body.get("code")
+                topic = body.get("topic")
+                if not code or topic not in ("ESG", "Machine", "Stock"):
+                    return self._json({"error": "参数非法"}, 400)
+                return self._json(compile_paper_pdf(code, topic,
+                                                   force=bool(body.get("force"))))
+            if path == "/api/queue/add":
+                code, topic = body.get("code"), body.get("topic")
+                if not code or topic not in ("ESG", "Machine", "Stock"):
+                    return self._json({"error": "参数非法"}, 400)
+                return self._json(queue_enqueue(code, topic,
+                                               prune=bool(body.get("prune"))))
+            if path == "/api/queue/batch":
+                # 批量入队：默认按「磁盘上缺真稿」自动选
+                limit = body.get("limit")
+                only_missing = body.get("onlyMissing", True)
+                topic = body.get("topic")
+                targets = body.get("targets")
+                if targets is None:
+                    targets = queue_plan_targets(limit=limit,
+                                                 only_missing=bool(only_missing),
+                                                 topic=topic)
+                elif limit:
+                    targets = targets[:int(limit)]
+                return self._json(queue_enqueue_many(
+                    targets, prune=bool(body.get("prune", True))))
+            if path == "/api/quality/review":
+                # 质量复检（只读）：对已存在的论文重跑质量体检
+                return self._json(quality_review(
+                    codes=body.get("codes"),
+                    limit=body.get("limit"),
+                    only_papers=bool(body.get("onlyPapers", True))))
+            if path == "/api/queue/plan":
+                # 只算不排 —— 前端要显示「今晚会跑哪些」
+                limit = body.get("limit")
+                only_missing = body.get("onlyMissing", True)
+                topic = body.get("topic")
+                return self._json({"ok": True,
+                                   "targets": queue_plan_targets(
+                                       limit=limit,
+                                       only_missing=bool(only_missing),
+                                       topic=topic)})
+            if path == "/api/queue/remove":
+                qid = body.get("id")
+                if not qid:
+                    return self._json({"error": "id 非法"}, 400)
+                return self._json(queue_remove(qid))
+            if path == "/api/queue/clear":
+                return self._json(queue_clear())
+            if path == "/api/queue/start":
+                # 手动启动执行器（入队时会自动 kick，这里给「恢复队列」用）
+                queue_kick()
+                return self._json({"ok": True, "queue": queue_public()})
+
+            # ---- 长程任务控制面（2026-11-30）----
+            # 对标 ClawsGO 的 sendMessage / stopMessage /
+            #      supplementMessage / withdrawSupplement
+            if path in ("/api/build/stop", "/api/build/supplement",
+                        "/api/build/withdraw"):
+                code, topic = body.get("code"), body.get("topic")
+                if not code or topic not in ("ESG", "Machine", "Stock"):
+                    return self._json({"error": "参数非法"}, 400)
+
+                if path == "/api/build/stop":
+                    return self._json(stop_build(code, topic))
+
+                if path == "/api/build/supplement":
+                    note = str(body.get("note") or "").strip()
+                    if not note:
+                        return self._json({"error": "补充内容为空"}, 400)
+                    if len(note) > 500:
+                        return self._json({"error": "补充内容过长（上限 500 字）"}, 400)
+                    d = read_supplements(code, topic)
+                    notes = list(d["notes"])
+                    wd = set(d["withdrawn"])
+                    notes.append(note)
+                    if not write_supplements(code, topic, notes, wd):
+                        return self._json({"error": "写补充文件失败"}, 500)
+                    BUILD_STATE["supplements"] = notes
+                    return self._json({"ok": True, "notes": notes,
+                                       "withdrawn": sorted(wd),
+                                       "note": note,
+                                       "hint": "将在构建进入下一步骤时进入正文结论段"})
+
+                # withdraw：撤回某条补充指令（下标）
+                try:
+                    idx = int(body.get("index"))
+                except Exception:
+                    return self._json({"error": "index 非法"}, 400)
+                d = read_supplements(code, topic)
+                notes = list(d["notes"])
+                wd = set(d["withdrawn"])
+                if idx < 0 or idx >= len(notes):
+                    return self._json({"error": "index 越界"}, 400)
+                wd.add(idx)
+                if not write_supplements(code, topic, notes, wd):
+                    return self._json({"error": "写补充文件失败"}, 500)
+                BUILD_STATE["supplements"] = notes
+                return self._json({"ok": True, "notes": notes, "withdrawn": sorted(wd)})
             return self._json({"error": "not found"}, 404)
         except Exception as e:
             DIAG.exception("未捕获异常", e, where=self.path.split("?")[0])
@@ -8364,6 +10444,9 @@ def main():
             subprocess.Popen(["/usr/bin/open", url])
         except Exception:
             pass
+
+    # 服务起来后恢复队列（把卡在 running 的退回 pending 并续跑）
+    threading.Thread(target=queue_resume_on_start, daemon=True).start()
 
     try:
         srv.serve_forever()

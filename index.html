@@ -526,6 +526,49 @@ button.act:disabled{opacity:.35;cursor:not-allowed}
 .focus .bx{border-bottom:1.5px solid var(--ink-2)}
 .log{background:rgba(var(--ov),.02);border:var(--hair);padding:8px;font-size:10px;max-height:200px;overflow:auto;white-space:pre-wrap;color:var(--ink-2)}
 .kv{display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--ink-3);padding:8px 12px;border-bottom:var(--hair)}
+/* 运行轨迹时间线（2026-11-30）：把构建日志解析成步骤序列 */
+.runtl{display:flex;flex-direction:column;gap:0;padding:6px 12px 10px}
+.runtl-step{display:grid;grid-template-columns:26px 1fr;gap:8px;align-items:start;padding:5px 0}
+.runtl-n{font-size:10px;color:var(--ink-3);text-align:right;padding-top:1px;font-variant-numeric:tabular-nums}
+.runtl-bar{position:relative;padding-left:11px;border-left:1px solid var(--hair)}
+.runtl-bar::before{content:"";position:absolute;left:-4px;top:5px;width:7px;height:7px;border-radius:50%;background:var(--ink-3);border:1px solid var(--hair)}
+.runtl-step[data-status=done] .runtl-bar::before{background:var(--ok,#3F7D5C)}
+.runtl-step[data-status=failed] .runtl-bar::before{background:var(--hot,#E06152)}
+.runtl-step[data-status=pending] .runtl-bar::before{background:transparent}
+.runtl-step[data-status=pending] .runtl-t{color:var(--ink-3);opacity:.6}
+.runtl-t{font-size:11px;color:var(--ink-2)}
+.runtl-d{font-size:10px;color:var(--ink-3);margin-top:2px;line-height:1.5}
+.runtl-res{margin:6px 0 0 11px;padding:7px 9px;background:rgba(var(--ov),.02);border:var(--hair);font-size:10.5px;line-height:1.65;color:var(--ink-2);max-height:170px;overflow:auto}
+.runtl-res div+div{margin-top:2px}
+.runtl-warn{margin:6px 0 0 11px;padding:6px 9px;border-left:2px solid var(--hot,#E06152);font-size:10.5px;color:var(--ink-2)}
+.runtl-empty{font-size:10.5px;color:var(--ink-3);padding:8px 12px}
+.runtl-hist{display:flex;flex-direction:column;margin:4px 0 0}
+.runtl-hrow{display:flex;gap:8px;align-items:center;padding:4px 12px;font-size:10.5px;border-bottom:var(--hair);cursor:pointer}
+.runtl-hrow:hover{background:rgba(var(--ov),.03)}
+.runtl-hrow .st{width:16px;text-align:center}
+.runtl-hrow .ok{color:var(--ok,#3F7D5C)}
+.runtl-hrow .bad{color:var(--hot,#E06152)}
+.runtl-hrow .wd{text-decoration:line-through;opacity:.5}
+.runtl-hrow .idx{color:var(--ink-3);min-width:16px;text-align:right}
+textarea#suppNote{width:100%;font-size:11px;padding:6px 8px;border:1px solid var(--hair);
+  border-radius:3px;background:var(--bg,transparent);color:var(--ink-2);resize:vertical;box-sizing:border-box}
+textarea#instrText{width:100%;font-size:11px;padding:6px 8px;border:1px solid var(--hair);
+  border-radius:3px;background:var(--bg,transparent);color:var(--ink-2);resize:vertical;box-sizing:border-box}
+.qitem{display:flex;gap:6px;align-items:center;padding:3px 12px;font-size:11px;
+  border-bottom:1px solid var(--hair)}
+.qitem .qpos{color:var(--ink-3);min-width:18px;text-align:right}
+.qitem .qcode{font-weight:600;min-width:96px}
+.qitem .qst{padding:0 5px;border-radius:2px;font-size:10px;border:1px solid var(--hair)}
+.qitem .qst.pending{color:var(--ink-3)}
+.qitem .qst.running{color:var(--warn,#C8A45C);border-color:var(--warn,#C8A45C)}
+.qitem .qst.done{color:var(--ok,#5FA87A);border-color:var(--ok,#5FA87A)}
+.qitem .qst.failed{color:var(--hot,#E06152);border-color:var(--hot,#E06152)}
+.tmark{font-size:9px;padding:0 4px;border-radius:2px;margin-left:4px;
+  border:1px solid currentColor;opacity:.85;font-weight:600;white-space:nowrap}
+.tmark.real{color:var(--ok,#5FA87A)}
+.tmark.claimed{color:var(--hot,#E06152)}
+.tmark.pipe{color:var(--warn,#C8A45C)}
+.tmark.ph{color:var(--ink-3)}
 .kv b{color:var(--ink-2);font-weight:600}
 .hidden{display:none!important}
 
@@ -1871,6 +1914,10 @@ button.act.theme-btn{
           <select id="filterTopic"><option value="">全部主题</option><option>ESG</option><option>Machine</option><option>Stock</option></select>
           <select id="filterStatus">
             <option value="">全部状态</option>
+            <option value="real">★ 真稿（有论文产物）</option>
+            <option value="placeholder">○ 占位（无产物）</option>
+            <option value="claimed">! 自称完成但无产物</option>
+            <option value="pipeline">◐ 有目录有进度</option>
             <option value="completed">completed</option>
             <option value="placeholder_only">placeholder</option>
             <option value="steered">有 steering</option>
@@ -1894,6 +1941,7 @@ button.act.theme-btn{
       <button data-act="undo" id="btnUndo" disabled>撤销</button>
       <button data-act="redo" id="btnRedo" disabled>重做</button>
       <button data-act="savedoc" id="btnSaveDoc">保存</button>
+      <button data-act="exportpdf" id="btnExportPdf" title="用 tectonic 把当前论文编译成 PDF（LaTeX，含中文排版）">导出 PDF</button>
       <button class="mode-pill" data-act="insertmode" id="btnInsertMode" data-on="off" title="开启后：在正文任意位置单击即可插入新段落">插入模式</button>
       <button class="mode-pill" data-act="fanhud" id="btnFanHud" title="展开写作方向扇形菜单（FAN HUD）。快捷键：双击光球并按住不放">写作方向</button>
       <button class="mode-pill" data-act="settings" id="btnSettings" title="模型选择 / API 接入 / 端口设置">⚙ 设置</button>
@@ -2103,6 +2151,55 @@ button.act.theme-btn{
       <h3>生成状态</h3>
       <div class="kv"><b id="buildStat">未在运行</b></div>
       <div class="log" id="buildLog" style="margin:8px 12px 12px"></div>
+    </div>
+
+    <div class="sec">
+      <h3>长程控制 <em>中断 · 补充指令</em></h3>
+      <div style="padding:9px 12px 0;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <button class="act" id="btnStopBuild">中断当前构建</button>
+        <span class="msg" id="stopMsg" style="padding:0"></span>
+      </div>
+      <div style="padding:8px 12px 0">
+        <textarea id="suppNote" rows="2" placeholder="补充指令（运行途中追加，将进入论文结论段）"></textarea>
+        <div style="display:flex;gap:6px;margin-top:6px">
+          <button class="act" id="btnSuppAdd">追加</button>
+        </div>
+        <div class="msg" id="suppMsg" style="padding:6px 0 0"></div>
+      </div>
+      <div class="runtl-hist" id="suppList"></div>
+    </div>
+
+    <div class="sec">
+      <h3>消息式下达 <em>自然语言 → 任务</em></h3>
+      <div style="padding:9px 12px 0">
+        <textarea id="instrText" rows="2" placeholder="例：跑 FE111228 Stock，预测期 6 个月，加动量和波动率"></textarea>
+        <div style="display:flex;gap:6px;margin-top:6px">
+          <button class="act" id="btnInstrSend">下达</button>
+          <button class="act" id="btnInstrParse">仅解析</button>
+        </div>
+        <div class="msg" id="instrMsg" style="padding:6px 0 0"></div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <h3>任务队列 <em>串行 · 批量</em></h3>
+      <div style="padding:9px 12px 0;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <button class="act" id="btnQueueAdd">当前任务入队</button>
+        <button class="act" id="btnQueueClear">清空待跑</button>
+        <button class="act" id="btnQueueBatch" title="按「主题 × 预测期 × 因子集」轮转挑选 10 篇规格互不重复的缺真稿任务入队（不是凑数，是挑规格差异大的）">批量补真稿 10 篇</button>
+        <button class="act" id="btnQueuePlan" title="只算不排：看会挑哪些">看计划</button>
+        <button class="act" id="btnQualityReview" title="对已有论文重跑质量体检（只读）">质量复检</button>
+        <span class="msg" id="queueMsg" style="padding:0"></span>
+      </div>
+      <div class="runtl-hist" id="queueList"></div>
+      <div class="runtl-hist" id="qualityList" style="display:none"></div>
+    </div>
+
+    <div class="sec">
+      <h3>运行轨迹 <em>步骤 · 可回放</em>
+        <button class="act" id="btnShareRun" style="float:right;margin-top:-3px">分享</button></h3>
+      <div class="runtl" id="runTimeline"><div class="runtl-empty">尚无运行记录</div></div>
+      <div class="runtl-hist" id="runHistory"></div>
     </div>
 
     <div class="sec">
@@ -4329,6 +4426,7 @@ function refreshAll(){
     renderDefects();
     renderCitations();
     pollBuild();
+    loadRunHistory();          /* 运行轨迹历史（2026-11-30）*/
     if (!currentSel && appState.tasks.length){
       selectTask(appState.tasks[0].code, appState.tasks[0].topic);
     }
@@ -4363,9 +4461,20 @@ function filteredTasks(){
   var fs = $('filterStatus').value;
   return appState.tasks.filter(function(t){
     if (ft && t.topic !== ft) return false;
+    /* ★ 占位/真稿分离（2026-11-30）：
+       cls 由**磁盘产物**判定（服务端 project_phase 实测），不是追踪表自称。
+       · real       → cls=paper      真稿
+       · placeholder→ cls=empty      占位（无任何产出）
+       · claimed    → cls=claimed    追踪表说 completed，但磁盘上没有论文 → 可疑
+       · pipeline   → cls=pipeline   有目录有进度但还没出论文 */
+    if (fs === 'real' && t.cls !== 'paper') return false;
+    if (fs === 'placeholder' && t.cls !== 'empty') return false;
+    if (fs === 'claimed' && t.cls !== 'claimed') return false;
+    if (fs === 'pipeline' && t.cls !== 'pipeline') return false;
     if (fs === 'steered' && !t.steering) return false;
     if (fs === 'nodir' && t.dirExists) return false;
-    if (fs && fs !== 'steered' && fs !== 'nodir' && t.status !== fs) return false;
+    if (fs && ['real','placeholder','claimed','pipeline','steered','nodir'].indexOf(fs) < 0
+        && t.status !== fs) return false;
     if (q){
       var hay = (t.code + ' ' + t.topic + ' ' + (t.title || '') + ' ' + (t.dir || '')).toLowerCase();
       if (hay.indexOf(q) === -1) return false;
@@ -4384,12 +4493,19 @@ function renderTaskList(){
     var sp = t.spec || {};
     var active = currentSel && currentSel.code === t.code && currentSel.topic === t.topic;
     var stageCls = t.phase.stage === '论文' ? 'ok' : (t.phase.stage === '待生成' ? 'bad' : 'warn');
+    /* ★ 真稿/占位徽标（2026-11-30）：cls 由磁盘产物判定，不是追踪表自称。
+       claimed = 追踪表说 completed 但磁盘上没论文 —— 标出来，别被误导。 */
+    var clsBadge = '';
+    if (t.cls === 'paper') clsBadge = '<span class="tmark real" title="磁盘上有真实论文产物">★真稿</span>';
+    else if (t.cls === 'claimed') clsBadge = '<span class="tmark claimed" title="追踪表自称完成，但磁盘上没有论文产物">!自称完成</span>';
+    else if (t.cls === 'pipeline') clsBadge = '<span class="tmark pipe" title="有目录有进度，尚未出论文">◐进行中</span>';
+    else clsBadge = '<span class="tmark ph" title="占位：磁盘上没有任何产出">○占位</span>';
     var specLine = 'H=' + sp.horizon + 'm · ' + ((sp.xs || []).join('+') || '—') +
                    ' · ' + winText(sp.wlen) + ' · ' + splitText(sp.split_q || 0);
     return '<button class="task' + (active ? ' active' : '') + (t.renamed ? ' renamed' : '') + '" data-code="' + esc(t.code) +
       '" data-topic="' + esc(t.topic) + '" data-title="' + esc(t.title || '') + '" data-origin="' + esc(t.origin || '') + '">' +
       '<span class="tc">' + esc(t.code) + (t.steering ? ' ◈' : '') +
-      (t.origin === 'import' ? '<span class="timport">导入</span>' : '') + '</span>' +
+      (t.origin === 'import' ? '<span class="timport">导入</span>' : '') + clsBadge + '</span>' +
       '<span class="tt">' + esc(t.topic) + '</span>' +
       '<span class="tspec">' + esc(specLine) + '</span>' +
       '<span class="tmeta"><span class="dot ' + stageCls + '"></span>' + esc(t.status) +
@@ -4431,6 +4547,9 @@ function selectTask(code, topic){
   $('steerNote').value = '';
   loadSpec(code, topic);
   loadPaper(code, topic);
+  loadRunFor(code, topic);    /* 运行轨迹：切任务时看该任务上次跑得怎么样 */
+  loadSupplements(code, topic); /* 长程控制：看该任务已追加的补充指令 */
+  loadQueue();               /* 任务队列：看当前排队情况 */
 }
 
 function taskTitle(code, topic){
@@ -4592,6 +4711,28 @@ function bindEditor(){
   if (cb) cb.addEventListener('click', clearSteer);
   var bb = $('btnBuild');
   if (bb) bb.addEventListener('click', runBuild);
+  var bs = document.getElementById('btnStopBuild');
+  if (bs) bs.addEventListener('click', stopBuild);
+  var ba = document.getElementById('btnSuppAdd');
+  if (ba) ba.addEventListener('click', addSupplement);
+  var bqa = document.getElementById('btnQueueAdd');
+  if (bqa) bqa.addEventListener('click', queueAdd);
+  var bqb = document.getElementById('btnQueueBatch');
+  if (bqb) bqb.addEventListener('click', queueBatch);
+  var bqp = document.getElementById('btnQueuePlan');
+  if (bqp) bqp.addEventListener('click', queuePlan);
+  var bqr = document.getElementById('btnQualityReview');
+  if (bqr) bqr.addEventListener('click', qualityReview);
+  var bis = document.getElementById('btnInstrSend');
+  if (bis) bis.addEventListener('click', function(){ instrSend(false); });
+  var bip = document.getElementById('btnInstrParse');
+  if (bip) bip.addEventListener('click', function(){ instrSend(true); });
+  var bsr = document.getElementById('btnShareRun');
+  if (bsr) bsr.addEventListener('click', shareRun);
+  var bep = document.getElementById('btnExportPdf');
+  if (bep) bep.addEventListener('click', exportPdf);
+  var bqc = document.getElementById('btnQueueClear');
+  if (bqc) bqc.addEventListener('click', queueClear);
 }
 
 /* ---------------- 规格对照（生效 vs 基础） ---------------- */
@@ -4844,9 +4985,402 @@ function pollBuild(){
       : (b.ok === null ? '未在运行'
         : ((b.ok ? '✓ 成功 ' : '✗ 失败 ') + b.code + ' ' + b.topic + ' · ' + b.stage + (b.error ? ' · ' + b.error : '')));
     $('buildLog').textContent = (b.log || []).join('\n');
+    // 运行轨迹（结构化步骤）：有步骤就画时间线
+    if (b.steps && b.steps.length) renderRunTimeline(b);
+    if (!b.running && b.ok !== null && b.ok !== undefined) loadRunHistory();
     if (b.running && buildTimer) window.clearTimeout(buildTimer);
     if (b.running) buildTimer = window.setTimeout(pollBuild, 2000);
   }).catch(function(){ /* 后端未起时静默 */ });
+}
+
+/* ─────────────── 运行轨迹（2026-11-30）───────────────
+   构建日志原来是「一坨纯文本」，看不出步骤边界，进程一重启就没了。
+   后端现在把日志解析成 steps/results/warnings 并落盘，
+   这里把它画成可读的时间线 + 可点的历史列表。            */
+function esc(s){
+  return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
+  });
+}
+
+function renderRunTimeline(run){
+  var box = $('runTimeline');
+  if(!box) return;
+  var h = '';
+  var steps = run.steps || [];
+  steps.forEach(function(st){
+    h += '<div class="runtl-step" data-status="' + esc(st.status) + '">'
+      +  '<div class="runtl-n">' + st.n + '/' + st.total + '</div>'
+      +  '<div class="runtl-bar"><div class="runtl-t">' + esc(st.label) + '</div>'
+      +  (st.detail ? '<div class="runtl-d">' + esc(st.detail) + '</div>' : '')
+      +  '</div></div>';
+  });
+  var res = run.results || [];
+  if (res.length){
+    h += '<div class="runtl-res">';
+    res.forEach(function(r){ h += '<div>· ' + esc(r) + '</div>'; });
+    h += '</div>';
+  }
+  (run.warnings || []).forEach(function(w){
+    h += '<div class="runtl-warn">⚠ ' + esc(w) + '</div>';
+  });
+  if (run.error){
+    h += '<div class="runtl-warn">✗ ' + esc(run.error) + '</div>';
+  }
+  if (!steps.length && !res.length){
+    h = '<div class="runtl-empty">尚无运行记录</div>';
+  }
+  box.innerHTML = h;
+}
+
+function shareRun(){
+  if (!currentSel){ alert('先选一个任务'); return; }
+  var url = location.origin + '/share/' + encodeURIComponent(currentSel.code) +
+            '_' + encodeURIComponent(currentSel.topic);
+  /* 复制到剪贴板；失败则弹窗给链接让人手动复制 */
+  if (navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(url).then(function(){
+      alert('分享链接已复制：\n' + url);
+    }).catch(function(){
+      prompt('复制这个链接：', url);
+    });
+  } else {
+    prompt('复制这个链接：', url);
+  }
+}
+
+function loadRunFor(code, topic){
+  /* 拉单个任务的最近一次运行轨迹并画出来；没有就不动（保持历史列表） */
+  fetch('/api/runs/' + encodeURIComponent(code) + '/' + encodeURIComponent(topic))
+    .then(function(r){ return r.ok ? r.json() : null; })
+    .then(function(j){
+      if (j && j.run) renderRunTimeline(j.run);
+    }).catch(function(){ /* 没有记录就算了 */ });
+}
+
+function loadRunHistory(){
+  fetch('/api/runs?limit=30').then(function(r){ return r.json(); }).then(function(j){
+    var box = $('runHistory');
+    if(!box) return;
+    var runs = (j && j.runs) || [];
+    if (!runs.length){ box.innerHTML = ''; return; }
+    var h = '';
+    runs.forEach(function(r){
+      var st = r.ok === true ? '<span class="st ok">✓</span>'
+              : r.ok === false ? '<span class="st bad">✗</span>'
+              : '<span class="st">·</span>';
+      h += '<div class="runtl-hrow" data-code="' + esc(r.code) + '" data-topic="' + esc(r.topic) + '">'
+        + st
+        + '<b style="min-width:150px">' + esc(r.code) + ' ' + esc(r.topic) + '</b>'
+        + '<span>' + esc(r.savedAt || r.startedAt || '') + '</span>'
+        + '<span style="color:var(--ink-3)">' + (r.stepCount||0) + ' 步 · '
+        + (r.resultCount||0) + ' 结果</span>'
+        + (r.error ? '<span class="bad">' + esc(r.error) + '</span>' : '')
+        + '</div>';
+    });
+    box.innerHTML = h;
+    box.querySelectorAll('.runtl-hrow').forEach(function(row){
+      row.addEventListener('click', function(){
+        var c = row.getAttribute('data-code'), t = row.getAttribute('data-topic');
+        fetch('/api/runs/' + encodeURIComponent(c) + '/' + encodeURIComponent(t))
+          .then(function(r){ return r.json(); })
+          .then(function(j){ if (j && j.run) renderRunTimeline(j.run); });
+      });
+    });
+  }).catch(function(){ /* 忽略 */ });
+}
+
+/* ---------------- LaTeX → PDF 导出（2026-11-30 第 6 项）----------------
+   用 tectonic（XeTeX 引擎 + xeCJK）把当前论文编译成 PDF。
+   ⚠️ tectonic 首次编译要下载包（实测 ~19s），之后按内容 hash 缓存 → 秒开。 */
+function exportPdf(){
+  if (!currentSel){ alert('先选一个任务'); return; }
+  var el = document.getElementById('docMsg');
+  var setMsg = function(t){ if (el) el.textContent = t; };
+  setMsg('PDF 编译中…（首次约 20 秒，之后走缓存）');
+  fetch('/api/pdf/compile', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({code: currentSel.code, topic: currentSel.topic})
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if (!j.ok){
+      setMsg('✗ PDF 编译失败：' + (j.error || '') +
+             (j.detail ? '（' + String(j.detail).split('\n')[0] + '）' : ''));
+      return;
+    }
+    var fn = String(j.pdf || '').split('/').pop();
+    var url = '/pdf/' + encodeURIComponent(fn);
+    setMsg('✓ PDF 已生成（' + Math.round((j.ms || 0) / 100) / 10 + 's' +
+           (j.cached ? ' · 缓存' : '') + '）');
+    /* 新窗口打开 PDF；浏览器可能直接下载 */
+    var w = window.open(url, '_blank');
+    if (!w) {
+      prompt('PDF 已生成，打开这个链接：', location.origin + url);
+    }
+  }).catch(function(e){
+    setMsg('✗ ' + (e && e.message ? e.message : e));
+  });
+}
+
+/* ---------------- 消息式下达（2026-11-30）----------------
+   对标 ClawsGO 的 sendMessage：一句自然语言 → 结构化任务 → 解析 → 入队。
+   ⚠️ 解析不出来就明说，不猜（解析器是确定性规则，可复现）。 */
+function instrSend(dryRun){
+  var text = ($('instrText').value || '').trim();
+  if (!text){ $('instrMsg').textContent = '指令为空'; return; }
+  $('instrMsg').textContent = dryRun ? '解析中…' : '下达中…';
+  fetch(dryRun ? '/api/instruction/parse' : '/api/instruction', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({text: text})
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if (dryRun){
+      if (j.ok){
+        $('instrMsg').textContent = '✓ ' + (j.parsed || []).join(' · ');
+      } else {
+        $('instrMsg').textContent = '✗ ' + (j.reason || j.error || '解析失败');
+      }
+      return;
+    }
+    if (j.ok){
+      var bits = [];
+      bits.push(j.code + '/' + j.topic);
+      if (j.parsed) bits.push(j.parsed.join(' · '));
+      if (j.steering && Object.keys(j.steering).length){
+        bits.push('steering=' + JSON.stringify(j.steering));
+      }
+      $('instrMsg').textContent = '✓ 已下达 ' + bits.join(' · ');
+      $('instrText').value = '';
+      loadQueue();
+    } else {
+      $('instrMsg').textContent = '✗ ' + (j.error || j.reason || '失败');
+    }
+  }).catch(function(e){ $('instrMsg').textContent = '✗ ' + e.message; });
+}
+
+/* ---------------- 任务队列（2026-11-30）----------------
+   原来一次只能跑一篇（BUILD_STATE.running 互斥）→ 夜间批量跑真稿做不到。
+   队列串行执行；入队即自动 kick。 */
+function queueAdd(){
+  if (!currentSel){ $('queueMsg').textContent = '未选择任务'; return; }
+  $('queueMsg').textContent = '入队中…';
+  fetch('/api/queue/add', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({code: currentSel.code, topic: currentSel.topic})
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if (j.ok){
+      $('queueMsg').textContent = '✓ 已入队';
+      loadQueue();
+    } else {
+      $('queueMsg').textContent = '✗ ' + (j.error || '失败');
+    }
+  }).catch(function(e){ $('queueMsg').textContent = '✗ ' + e.message; });
+}
+
+function queueRemove(id){
+  fetch('/api/queue/remove', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({id: id})
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if (!j.ok) $('queueMsg').textContent = '✗ ' + (j.error || '失败');
+    loadQueue();
+  }).catch(function(e){ $('queueMsg').textContent = '✗ ' + e.message; });
+}
+
+function queueClear(){
+  fetch('/api/queue/clear', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: '{}'
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if (j.ok) $('queueMsg').textContent = '✓ 已清空待跑';
+    loadQueue();
+  }).catch(function(e){ $('queueMsg').textContent = '✗ ' + e.message; });
+}
+
+/* ---------------- 批量补真稿（2026-11-30 20:13）----------------
+   主人：「不要 140 篇，不要数量，要质量，删减到 10 篇」
+   → 批量只排 10 篇，且按「主题 × 预测期 × 因子集」轮转挑选，
+     保证 10 篇规格互不重复（不是同质的批量货）。
+   → 每篇构建后自动过**质量闸**（字数/章节/引用/图表/结果表/口径自检），
+     不过关在队列里标 failed 并写清哪项没过。 */
+function queueBatch(){
+  $('queueMsg').textContent = '挑选中…';
+  fetch('/api/queue/batch', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({limit: 10, onlyMissing: true, prune: true})
+  }).then(function(r){ return r.json(); }).then(function(j){
+    $('queueMsg').textContent = j.ok
+      ? ('✓ 已入队 ' + j.added + ' 篇（跳过 ' + j.skipped + '）')
+      : ('✗ ' + (j.error || '失败'));
+    loadQueue();
+  }).catch(function(e){ $('queueMsg').textContent = '✗ ' + e.message; });
+}
+
+function queuePlan(){
+  fetch('/api/queue/plan', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({limit: 10, onlyMissing: true})
+  }).then(function(r){ return r.json(); }).then(function(j){
+    var ts = j.targets || [];
+    if (!ts.length){ $('queueMsg').textContent = '没有缺真稿的任务了'; return; }
+    var byTopic = {}, byH = {};
+    ts.forEach(function(t){
+      byTopic[t.topic] = (byTopic[t.topic] || 0) + 1;
+      byH[t.horizon] = (byH[t.horizon] || 0) + 1;
+    });
+    $('queueMsg').textContent = '计划 ' + ts.length + ' 篇｜主题 ' +
+      JSON.stringify(byTopic) + '｜预测期 ' + JSON.stringify(byH);
+  }).catch(function(e){ $('queueMsg').textContent = '✗ ' + e.message; });
+}
+
+function qualityReview(){
+  fetch('/api/quality/review', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({onlyPapers: true})
+  }).then(function(r){ return r.json(); }).then(function(j){
+    var box = $('qualityList');
+    if (!box) return;
+    box.style.display = '';
+    var items = j.items || [];
+    var h = '<div style="padding:6px 10px;font-size:11px">质量体检：' +
+      esc(j.passed) + ' / ' + esc(j.total) + ' 篇合格</div>';
+    items.slice(0, 40).forEach(function(it){
+      var m = it.measured || {};
+      h += '<div class="qitem">'
+        + '<span class="qcode">' + esc(it.code) + '</span>'
+        + '<span class="tt">' + esc(it.topic) + '</span>'
+        + '<span style="flex:1;font-size:10px;color:var(--ink-4)">'
+        + esc(m.chars) + '字 · ' + esc(m.sections) + '节 · 引用'
+        + esc(m.refs) + ' · 图' + esc(m.figures) + ' · 表' + esc(m.tables)
+        + '</span>'
+        + '<span class="qst ' + (it.ok ? 'done' : 'failed') + '">'
+        + (it.ok ? '合格' : '不合格') + '</span></div>';
+      if (!it.ok && (it.failures || []).length){
+        h += '<div style="padding:0 10px 6px 30px;font-size:10px;color:#c0392b">'
+          + it.failures.map(esc).join('；') + '</div>';
+      }
+    });
+    box.innerHTML = h;
+  }).catch(function(e){
+    var box = $('qualityList');
+    if (box){ box.style.display=''; box.innerHTML = '<div class="runtl-empty">✗ ' + esc(e.message) + '</div>'; }
+  });
+}
+
+function loadQueue(){
+  fetch('/api/queue').then(function(r){ return r.json(); }).then(function(j){
+    var box = $('queueList');
+    if (!box || !j || !j.ok) return;
+    var items = j.items || [];
+    if (!items.length){
+      box.innerHTML = '<div class="runtl-empty">队列为空</div>';
+      return;
+    }
+    var labels = {pending: '待跑', running: '在跑', done: '完成', failed: '失败', canceled: '已取消'};
+    var h = '';
+    items.forEach(function(it, i){
+      h += '<div class="qitem">'
+        + '<span class="qpos">' + (i + 1) + '</span>'
+        + '<span class="qcode">' + esc(it.code) + '</span>'
+        + '<span class="tt">' + esc(it.topic) + '</span>'
+        + '<span class="qst ' + esc(it.status) + '">' + (labels[it.status] || it.status) + '</span>'
+        + (it.prune ? '<span style="font-size:10px;color:var(--ink-4)">剪枝</span>' : '')
+        + '<span style="flex:1"></span>'
+        + (it.error ? '<span style="font-size:10px;color:#c0392b;max-width:280px;overflow:hidden;'
+                     + 'text-overflow:ellipsis;white-space:nowrap" title="'
+                     + esc(it.error) + '">✗ ' + esc(it.error) + '</span>' : '')
+        + (it.status === 'pending'
+            ? '<span class="act" data-qrm="' + esc(it.id) + '" style="cursor:pointer">移除</span>'
+            : '')
+        + '</div>';
+    });
+    box.innerHTML = h;
+    box.querySelectorAll('[data-qrm]').forEach(function(el){
+      el.addEventListener('click', function(){
+        queueRemove(el.getAttribute('data-qrm'));
+      });
+    });
+  }).catch(function(){ /* 后端未起时静默 */ });
+}
+
+/* ---------------- 长程控制面（2026-11-30）----------------
+   对标 ClawsGO 的 stopMessage / supplementMessage / withdrawSupplement。
+   之前构建一跑起来就只能干等 2400s 超时，无法中断、也无法追加指令。 */
+function stopBuild(){
+  if (!currentSel){ $('stopMsg').textContent = '未选择任务'; return; }
+  $('stopMsg').textContent = '中断中…';
+  fetch('/api/build/stop', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({code: currentSel.code, topic: currentSel.topic})
+  }).then(function(r){ return r.json(); }).then(function(j){
+    $('stopMsg').textContent = j.ok ? (j.message || '已中断') : ('✗ ' + (j.error || '失败'));
+    pollBuild();
+  }).catch(function(e){ $('stopMsg').textContent = '✗ ' + e.message; });
+}
+
+function addSupplement(){
+  if (!currentSel){ $('suppMsg').textContent = '未选择任务'; return; }
+  var note = ($('suppNote').value || '').trim();
+  if (!note){ $('suppMsg').textContent = '补充内容为空'; return; }
+  $('suppMsg').textContent = '追加中…';
+  fetch('/api/build/supplement', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({code: currentSel.code, topic: currentSel.topic, note: note})
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if (j.ok){
+      $('suppNote').value = '';
+      $('suppMsg').textContent = '✓ 已追加（' + (j.notes ? j.notes.length : 0) + ' 条）· ' + (j.hint || '');
+      loadSupplements(currentSel.code, currentSel.topic);
+    } else {
+      $('suppMsg').textContent = '✗ ' + (j.error || '失败');
+    }
+  }).catch(function(e){ $('suppMsg').textContent = '✗ ' + e.message; });
+}
+
+function withdrawSupplement(index){
+  if (!currentSel) return;
+  fetch('/api/build/withdraw', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({code: currentSel.code, topic: currentSel.topic, index: index})
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if (!j.ok) $('suppMsg').textContent = '✗ ' + (j.error || '失败');
+    loadSupplements(currentSel.code, currentSel.topic);
+  }).catch(function(e){ $('suppMsg').textContent = '✗ ' + e.message; });
+}
+
+function loadSupplements(code, topic){
+  fetch('/api/build/supplements?code=' + encodeURIComponent(code) + '&topic=' + encodeURIComponent(topic))
+    .then(function(r){ return r.json(); }).then(function(j){
+      var box = $('suppList');
+      if (!box || !j || !j.ok){ return; }
+      var notes = j.notes || [], wd = j.withdrawn || [];
+      if (!notes.length){ box.innerHTML = ''; return; }
+      var h = '';
+      notes.forEach(function(n, i){
+        var isWd = wd.indexOf(i) >= 0;
+        h += '<div class="runtl-hrow' + (isWd ? ' wd' : '') + '">'
+          + '<span class="idx">' + (i + 1) + '</span>'
+          + '<span style="flex:1">' + esc(n) + '</span>'
+          + (isWd ? '<span class="wd">已撤回</span>'
+                  : '<span class="act" data-wd="' + i + '" style="cursor:pointer">撤回</span>')
+          + '</div>';
+      });
+      box.innerHTML = h;
+      box.querySelectorAll('[data-wd]').forEach(function(el){
+        el.addEventListener('click', function(){
+          withdrawSupplement(parseInt(el.getAttribute('data-wd'), 10));
+        });
+      });
+    }).catch(function(){ /* 后端未起时静默 */ });
 }
 
 /* ---------------- focus monitor ---------------- */
@@ -4882,12 +5416,25 @@ function renderDefects(){
   var host = $('defectPanel');
   if (!d.available){ host.innerHTML = '<div class="empty">未找到缺陷清单</div>'; return; }
   var st = d.stats || {};
+  // ⚠️ 这是一份**历史快照**（生成当天的论文缺陷清单），该批论文当天已被删除。
+  //    若按「当前 N 篇论文里有 X 篇不符」渲染 ⇒ 假红灯（会让人以为现在的论文有问题）。
+  //    ⇒ 快照口径必须显式标注，且只报**磁盘上仍存在**的论文。
+  var snap = d.snapshot === true;
   var head = '<div class="kv" style="border:none;padding:0 0 8px">' +
-    '<span>项目 <b>' + esc(st.count) + '</b></span>' +
+    '<span>' + (snap ? '现存项目 ' : '项目 ') + '<b>' + esc(st.count) + '</b></span>' +
     '<span>H不符 <b>' + esc(st.horizonMismatch) + '</b></span>' +
     '<span>N一致 <b>' + esc(st.tableNMatch) + '</b></span>' +
-    '<span>丢样中位 <b>' + esc(st.lossMedian) + '%</b></span></div>' +
-    '<div class="empty" style="padding:0 0 6px">来源：' + esc(d.source) + '（丢样 ' + esc(st.lossMin) + '%–' + esc(st.lossMax) + '%）</div>';
+    '<span>丢样中位 <b>' + esc(st.lossMedian) + '%</b></span></div>';
+  if (snap) {
+    head += '<div class="empty" style="padding:0 0 6px">历史快照 ' + esc(d.snapshotDate || '') +
+      '：来源 ' + esc(d.source) + '（共 ' + esc(st.snapshotCount) + ' 篇，' +
+      '其中 ' + esc(st.deletedCount) + ' 篇已删除不再计入；丢样 ' +
+      esc(st.lossMin) + '%–' + esc(st.lossMax) + '%）。' +
+      '下列指标仅统计磁盘上仍存在的论文，不代表当前论文状态。</div>';
+  } else {
+    head += '<div class="empty" style="padding:0 0 6px">来源：' + esc(d.source) +
+      '（丢样 ' + esc(st.lossMin) + '%–' + esc(st.lossMax) + '%）</div>';
+  }
   var rows = (d.rows || []).slice(0, 60).map(function(r){
     var dir = r['dir'] || r['﻿dir'] || '';
     return '<tr><td style="font-size:10px">' + esc(dir) + '</td>' +

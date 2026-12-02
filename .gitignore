@@ -28,3 +28,9 @@ config/settings.local.json
 # 编辑器
 .idea/
 .vscode/
+
+# 演示/测试状态目录
+state-demo/
+
+# 一次性补丁脚本
+.p_ui.py

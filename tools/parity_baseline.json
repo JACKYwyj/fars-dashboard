@@ -1,0 +1,45 @@
+{
+  "_readme": "指针层 CSS 与原版 Spaceship 的**有意差异**清单。比对器（tools/parity_css.py）会把这些条目从差异里剔除。改动 FARS 指针层时，若某条适配不再需要，应从这里删除 —— 删掉后比对器会重新报出来。",
+  "accepted": [
+    {
+      "kind": "selector",
+      "selector": "html[data-cursor=custom] [contenteditable=true]",
+      "reason": "必要适配：原版是纯阅读界面，没有输入控件。FARS 有搜索框/摘要输入框，全局 cursor:none 会让输入框无法定位文本光标。"
+    },
+    {
+      "kind": "selector",
+      "selector": "html[data-cursor=custom] [contenteditable=true]:focus",
+      "reason": "必要适配：同上，聚焦时恢复文本光标。"
+    },
+    {
+      "kind": "selector",
+      "selector": "html[data-cursor=custom] input",
+      "reason": "必要适配：同上。"
+    },
+    {
+      "kind": "selector",
+      "selector": "html[data-cursor=custom] input:focus",
+      "reason": "必要适配：同上。"
+    },
+    {
+      "kind": "selector",
+      "selector": "html[data-cursor=custom] select",
+      "reason": "必要适配：同上。"
+    },
+    {
+      "kind": "selector",
+      "selector": "html[data-cursor=custom] select:focus",
+      "reason": "必要适配：同上。"
+    },
+    {
+      "kind": "selector",
+      "selector": "html[data-cursor=custom] textarea",
+      "reason": "必要适配：同上。"
+    },
+    {
+      "kind": "selector",
+      "selector": "html[data-cursor=custom] textarea:focus",
+      "reason": "必要适配：同上。"
+    }
+  ]
+}

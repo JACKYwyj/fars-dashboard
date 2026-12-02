@@ -55,6 +55,8 @@ echo "=== PyInstaller 打包 ==="
   --add-data "$HERE/index.html:." \
   --add-data "$HERE/samples:samples" \
   --add-data "$HERE/assets:assets" \
+  --add-data "$HERE/run_build.sh:." \
+  --add-data "$HERE/feishu_sync:feishu_sync" \
   --paths "$HERE" \
   --collect-all docx \
   --collect-all numpy \
@@ -68,6 +70,9 @@ echo "=== PyInstaller 打包 ==="
   --hidden-import filemgr \
   --hidden-import audit \
   --hidden-import diaglog \
+  --hidden-import runlog \
+  --hidden-import sources \
+  --hidden-import fars_data \
   --hidden-import pypdf \
   --windowed \
   --osx-bundle-identifier com.farsecon.fars.dashboard \
@@ -160,7 +165,7 @@ echo "=== 净化：去掉构建期泄漏的本机绝对路径 ==="
 #   → 拿到包的人能看到你的**用户名 + 本机目录结构**。
 #   → 打包后统一把文本文件里的本机绝对路径替换掉。
 # ⚠️ 2026-12-02：原先这里写死真实用户名来匹配 → 公开仓库不该留构建者身份。
-#   改用 $BUILD_USER（构建时动态取当前用户名）匹配，功能完全不变。
+#   改用 ${BUILD_USER}（构建时动态取当前用户名）匹配，功能完全不变。
 /usr/bin/python3 - "$APP" "$HOME" "$BUILD_USER" <<'PYEOF'
 import sys, os
 app, home, build_user = sys.argv[1], sys.argv[2], sys.argv[3]

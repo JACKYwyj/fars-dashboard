@@ -83,6 +83,13 @@ def redact(text, max_len=8000):
             s = pat.sub(rep, s)
         else:
             s = pat.sub(rep, s)
+    # 本机绝对路径 → 脱敏（保结构，不暴露用户名/家目录）
+    # ⚠️ 2026-11-26 实测踩过：traceback 里的 `File "/Users/<用户名>/..."`
+    #    **原样留在导出包里**（实测 63 处）—— env.json 走了 _mask_path，
+    #    但 app.log / client.log / requests.log 全部漏掉。
+    #    → 拿到包的人能看到本机用户名 + 目录结构。
+    #    放在 redact() 里 = 写日志时 + 导出时两道关都覆盖。
+    s = _mask_path(s)
     # 长文本 → 截断并标注
     s = _LONG_TEXT.sub(lambda m: m.group(1)[:60] + "…[长文本已截断]", s)
     if len(s) > max_len:

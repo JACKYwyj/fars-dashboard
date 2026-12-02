@@ -29,6 +29,8 @@ DIST="$HERE/dist"
 APP_NAME="FARS Dashboard"
 BUILD="$HERE/.build"
 VENV="$BUILD/venv"
+# 构建机当前用户名 —— 用于打包时脱敏（原先写死真实用户名，公开仓库不宜留）
+BUILD_USER="$(id -un)"
 
 if [ ! -x "$VENV/bin/python" ]; then
   echo "=== 建打包环境 ==="
@@ -137,16 +139,31 @@ else
   echo "  ✅ 未发现 API Key"
 fi
 echo
+echo "=== 检查包里有没有泄漏构建机用户名 ==="
+# ⚠️ 2026-11-26 加：原来的扫描只查 API key，不查**本机用户名**。
+#   而用户名泄漏是真实发生过的（诊断包 traceback 带 /Users/<用户名>）。
+#   → 打包时就把这类泄漏挡住，别等发出去才发现。
+USERNAME_LEAK=$(grep -rl "/Users/$BUILD_USER" "$APP/Contents" 2>/dev/null | head -5)
+if [ -n "$USERNAME_LEAK" ]; then
+  echo "  ⚠️ 发现含本机用户名的文件："
+  echo "$USERNAME_LEAK" | sed 's/^/    /'
+  echo "  → 这些文件会被下面的净化步骤处理"
+else
+  echo "  ✅ 未发现本机用户名泄漏"
+fi
+echo
 echo "=== 净化：去掉构建期泄漏的本机绝对路径 ==="
 # ⚠️ 2026-11-23 23:0x 修（用户问「内测文件里有没有我的敏感信息」）：
 #   PyInstaller 打进来的第三方包 RECORD 文件里嵌着**构建机的绝对路径**：
-#     ../../../../../../../../Library/Caches/com.apple.python/Users/wangyunjie/
+#     ../../../../../../../../Library/Caches/com.apple.python/Users/<用户名>/
 #       .openclaw/workspace/tools/fars-dashboard/.build/venv/...
 #   → 拿到包的人能看到你的**用户名 + 本机目录结构**。
 #   → 打包后统一把文本文件里的本机绝对路径替换掉。
-/usr/bin/python3 - "$APP" "$HOME" <<'PYEOF'
+# ⚠️ 2026-12-02：原先这里写死真实用户名来匹配 → 公开仓库不该留构建者身份。
+#   改用 $BUILD_USER（构建时动态取当前用户名）匹配，功能完全不变。
+/usr/bin/python3 - "$APP" "$HOME" "$BUILD_USER" <<'PYEOF'
 import sys, os
-app, home = sys.argv[1], sys.argv[2]
+app, home, build_user = sys.argv[1], sys.argv[2], sys.argv[3]
 hits, fixed = 0, 0
 targets = [home, os.path.expanduser("~").replace("/Users/", "/Users/")]
 for root, dirs, files in os.walk(app):
@@ -157,7 +174,7 @@ for root, dirs, files in os.walk(app):
                 continue
             with open(p, "rb") as f:
                 raw = f.read()
-            if b"wangyunjie" not in raw and home.encode() not in raw:
+            if build_user.encode() not in raw and home.encode() not in raw:
                 continue
             hits += 1
             try:
@@ -165,8 +182,8 @@ for root, dirs, files in os.walk(app):
             except UnicodeDecodeError:
                 continue
             new = txt.replace(home, "<HOME>")
-            new = new.replace("/Users/wangyunjie", "/Users/<USER>")
-            new = new.replace("wangyunjie", "<USER>")
+            new = new.replace("/Users/" + build_user, "/Users/<USER>")
+            new = new.replace(build_user, "<USER>")
             if new != txt:
                 with open(p, "w", encoding="utf-8") as f:
                     f.write(new)
